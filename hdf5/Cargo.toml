@@ -29,7 +29,7 @@ cfg-if = { workspace = true }
 libc = { workspace = true }
 libloading = { workspace = true }
 ndarray = ">=0.15, <=0.17"
-parking_lot = "0.12"
+parking_lot = "0.13"
 pastey = "0.2.3"
 # internal
 hdf5-types = { workspace = true }
@@ -38,7 +38,7 @@ hdf5-types = { workspace = true }
 clap = { version = "4", features = ["derive"] }
 half = { workspace = true }
 num-complex = { workspace = true }
-parking_lot = "0.12.3"
+parking_lot = "0.13.0"
 pretty_assertions = "1.4"
 rand = "0.10"
 regex = "1.10"
