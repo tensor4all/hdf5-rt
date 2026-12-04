@@ -45,7 +45,7 @@ fn main() -> hdf5_rt::Result<()> {
 ## Requirements
 
 - **HDF5 1.10.4 or later** installed on your system
-- Rust 1.80.0+
+- Rust 1.85.1+
 
 ```bash
 # Ubuntu/Debian
