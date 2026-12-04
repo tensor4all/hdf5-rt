@@ -10,7 +10,7 @@ This file only records what is specific to `hdf5-rt`:
 
 ## Local facts
 
-- **MSRV**: `rust-version = "1.80.0"` in the workspace manifest, inherited by `hdf5` and `hdf5-types`. CI pins `stable`
+- **MSRV**: `rust-version = "1.85.1"` in the workspace manifest, inherited by `hdf5` and `hdf5-types`. CI pins `stable`
   and has no `msrv` job, so the claim is not checked by CI.
 - **Feature combinations CI builds**: `--all-features` for the workspace tests, and the default set for clippy. The
   matrix varies the HDF5 library, not the Cargo features: HDF5 1.10.4 (conda), 1.10.x (apt), 1.12 (conda) on
@@ -32,5 +32,5 @@ This file only records what is specific to `hdf5-rt`:
 
 ## Anything here that departs from the shared rules
 
-One does: the `msrv` gate is not run — `rust-version = "1.80.0"` is declared but nothing builds on 1.80.0. That is a
+One does: the `msrv` gate is not run — `rust-version = "1.85.1"` is declared but nothing builds on 1.85.1, so the declared floor is unchecked. That is a
 gap to close, not an exemption from the other gates.
