@@ -92,6 +92,17 @@ jobs:
         shell: bash -el {0}
         run: cargo test --workspace --all-features --verbose
 
+  package:
+    name: cargo package
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+      - name: Package workspace
+        run: cargo package --workspace
+
   macos:
     name: macOS
     runs-on: macos-latest
