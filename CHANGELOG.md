@@ -2,7 +2,8 @@
 
 ## hdf5-rt unreleased
 - Added `Reader::read_slice_into_raw` and `Writer::write_slice_raw` (also on `Container`):
-  hyperslab read/write on raw slices in C order, with no ndarray and no hidden allocation.
+  hyperslab read/write on raw slices in C order, with no intermediate `Vec`/`ArrayD` allocation (the same HDF5 dataspace objects
+  `read_slice` builds are still created).
 - Synced with upstream `metno/hdf5-rust` `main` at `87bbee7`: `Group::link_info`,
   `Datatype::{compound, compound_with_size, enumeration, vlen, base}`, `CompoundMember`,
   `EnumVariant`/`EncodedEnumVariant`, and the loader side of `H5Lget_info`, `H5Tconvert` and

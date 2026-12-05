@@ -223,16 +223,93 @@ pub fn test_slice_raw_errors_leave_dataset_unchanged() {
     })
 }
 
-/// Attributes are rejected, as with `read_slice`/`write_slice`.
+/// Attributes are rejected, as with `read_slice`/`write_slice`. The rejection comes before the
+/// length check and before the empty-selection short circuit, for any attribute dimensionality.
 #[test]
 pub fn test_slice_raw_rejects_attributes() {
+    const MSG: &str = "Slicing cannot be used on attribute datasets";
     with_tmp_file(|file| {
         let ds = file.new_dataset::<i32>().shape([2]).create("d").unwrap();
         let attr = ds.new_attr::<i32>().shape([4]).create("a").unwrap();
+
+        // matching length
         let err = attr.write_slice_raw(&[1i32, 2], 0..2).unwrap_err();
-        assert_eq!(err.to_string(), "Slicing cannot be used on attribute datasets");
+        assert_eq!(err.to_string(), MSG);
+        assert_is_internal(&err);
         let mut buf = [0i32; 2];
         let err = attr.read_slice_into_raw(0..2, &mut buf).unwrap_err();
-        assert_eq!(err.to_string(), "Slicing cannot be used on attribute datasets");
+        assert_eq!(err.to_string(), MSG);
+        assert_is_internal(&err);
+
+        // empty selection must still be rejected (not `Ok`)
+        let err = attr.write_slice_raw::<i32, _>(&[], s![0..0]).unwrap_err();
+        assert_eq!(err.to_string(), MSG);
+        let err = attr.read_slice_into_raw(s![0..0], &mut [0i32; 0]).unwrap_err();
+        assert_eq!(err.to_string(), MSG);
+
+        // length-mismatched selection reports the attribute error, not the length error
+        let err = attr.write_slice_raw(&[1i32, 2, 3], 0..2).unwrap_err();
+        assert_eq!(err.to_string(), MSG);
+        let mut buf = [0i32; 5];
+        let err = attr.read_slice_into_raw(0..2, &mut buf).unwrap_err();
+        assert_eq!(err.to_string(), MSG);
+        assert_eq!(buf, [0; 5]);
+
+        // multi-dimensional attribute
+        let attr2 = ds.new_attr::<i32>().shape([2, 3]).create("a2").unwrap();
+        let err = attr2.write_slice_raw(&[0i32; 6], s![.., ..]).unwrap_err();
+        assert_eq!(err.to_string(), MSG);
+        let mut buf = [0i32; 6];
+        let err = attr2.read_slice_into_raw(s![.., ..], &mut buf).unwrap_err();
+        assert_eq!(err.to_string(), MSG);
+        let err = attr2.write_slice_raw(&[0i32; 5], s![.., ..]).unwrap_err();
+        assert_eq!(err.to_string(), MSG);
+        let err = attr2.write_slice_raw::<i32, _>(&[], s![0..0, ..]).unwrap_err();
+        assert_eq!(err.to_string(), MSG);
+
+        // scalar attribute
+        let attr0 = ds.new_attr::<i32>().shape(()).create("a0").unwrap();
+        let err = attr0.write_slice_raw(&[1i32], ()).unwrap_err();
+        assert_eq!(err.to_string(), MSG);
+        let mut buf = [0i32; 1];
+        let err = attr0.read_slice_into_raw((), &mut buf).unwrap_err();
+        assert_eq!(err.to_string(), MSG);
+    })
+}
+
+/// A scalar (0-d) dataset goes through the `None`/`None` dataspace branch.
+#[test]
+pub fn test_slice_raw_scalar_dataset() {
+    with_tmp_file(|file| {
+        let ds = file.new_dataset::<i32>().shape(()).create("d").unwrap();
+        ds.write_slice_raw(&[42i32], ()).unwrap();
+        assert_eq!(ds.read_scalar::<i32>().unwrap(), 42);
+        let mut buf = [0i32; 1];
+        assert_eq!(ds.read_slice_into_raw((), &mut buf).unwrap(), 1);
+        assert_eq!(buf, [42]);
+    })
+}
+
+/// The raw slice methods honour the reader's conversion level.
+#[test]
+pub fn test_slice_raw_honours_conversion() {
+    with_tmp_file(|file| {
+        let ds = file.new_dataset::<i32>().shape([4]).create("d").unwrap();
+        ds.write_raw(&[1i32, 2, 3, 4]).unwrap();
+
+        let mut buf = [0i64; 2];
+        let err = ds.as_reader().no_convert().read_slice_into_raw(1..3, &mut buf).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "Cannot convert from int32 to int64, required conversion no-op; available: hard"
+        );
+        assert_eq!(buf, [0; 2]);
+
+        // default (soft) conversion allows it; exact type works with no-op
+        assert_eq!(ds.read_slice_into_raw(1..3, &mut buf).unwrap(), 2);
+        assert_eq!(buf, [2, 3]);
+        let mut buf = [0i32; 2];
+        ds.as_reader().no_convert().read_slice_into_raw(1..3, &mut buf).unwrap();
+        assert_eq!(buf, [2, 3]);
     })
 }
