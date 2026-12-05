@@ -114,6 +114,43 @@ impl<'a> Reader<'a> {
         }
     }
 
+    /// Reads the elements selected by `selection`, in C order, into `buf`.
+    ///
+    /// `buf.len()` must equal the number of selected elements, otherwise an error is returned
+    /// before any HDF5 call. An empty selection returns `Ok(0)` without an HDF5 call. Returns
+    /// the number of elements read. Cannot be used on attributes.
+    pub fn read_slice_into_raw<T, S>(&self, selection: S, buf: &mut [T]) -> Result<usize>
+    where
+        T: H5Type,
+        S: TryInto<Selection>,
+        Error: From<S::Error>,
+    {
+        ensure!(!self.obj.is_attr(), "Slicing cannot be used on attribute datasets");
+
+        let selection = selection.try_into()?;
+        let obj_space = self.obj.space()?;
+        let out_shape = selection.out_shape(obj_space.shape())?;
+        let out_size: Ix = out_shape.iter().product();
+        let fspace = obj_space.select(selection)?;
+        ensure!(
+            buf.len() == out_size,
+            "Buffer length ({}) != selection size ({})",
+            buf.len(),
+            out_size
+        );
+
+        if out_size == 0 {
+            Ok(0)
+        } else if obj_space.ndim() == 0 {
+            self.read_into_buf(buf.as_mut_ptr(), None, None)?;
+            Ok(out_size)
+        } else {
+            let mspace = Dataspace::try_new([out_size])?;
+            self.read_into_buf(buf.as_mut_ptr(), Some(&fspace), Some(&mspace))?;
+            Ok(out_size)
+        }
+    }
+
     /// Reads a dataset/attribute into an n-dimensional array.
     ///
     /// If the array has a fixed number of dimensions, it must match the dimensionality
@@ -309,6 +346,41 @@ impl<'a> Writer<'a> {
             );
 
             self.write_from_buf(view.as_ptr(), Some(&fspace), Some(&mspace))
+        }
+    }
+
+    /// Writes `data`, in C order, to the elements selected by `selection`.
+    ///
+    /// `data.len()` must equal the number of selected elements, otherwise an error is returned
+    /// before any HDF5 call. An empty selection returns without an HDF5 call. Cannot be used
+    /// on attributes.
+    pub fn write_slice_raw<T, S>(&self, data: &[T], selection: S) -> Result<()>
+    where
+        T: H5Type,
+        S: TryInto<Selection>,
+        Error: From<S::Error>,
+    {
+        ensure!(!self.obj.is_attr(), "Slicing cannot be used on attribute datasets");
+
+        let selection = selection.try_into()?;
+        let obj_space = self.obj.space()?;
+        let out_shape = selection.out_shape(obj_space.shape())?;
+        let out_size: Ix = out_shape.iter().product();
+        let fspace = obj_space.select(selection)?;
+        ensure!(
+            data.len() == out_size,
+            "Data length ({}) != selection size ({})",
+            data.len(),
+            out_size
+        );
+
+        if out_size == 0 {
+            Ok(())
+        } else if obj_space.ndim() == 0 {
+            self.write_from_buf(data.as_ptr(), None, None)
+        } else {
+            let mspace = Dataspace::try_new([out_size])?;
+            self.write_from_buf(data.as_ptr(), Some(&fspace), Some(&mspace))
         }
     }
 
@@ -653,6 +725,30 @@ impl Container {
         D: ndarray::Dimension,
     {
         self.as_reader().read_slice(selection)
+    }
+
+    /// Reads the elements selected by `selection`, in C order, into `buf`.
+    ///
+    /// See [`Reader::read_slice_into_raw`].
+    pub fn read_slice_into_raw<T, S>(&self, selection: S, buf: &mut [T]) -> Result<usize>
+    where
+        T: H5Type,
+        S: TryInto<Selection>,
+        Error: From<S::Error>,
+    {
+        self.as_reader().read_slice_into_raw(selection, buf)
+    }
+
+    /// Writes `data`, in C order, to the elements selected by `selection`.
+    ///
+    /// See [`Writer::write_slice_raw`].
+    pub fn write_slice_raw<T, S>(&self, data: &[T], selection: S) -> Result<()>
+    where
+        T: H5Type,
+        S: TryInto<Selection>,
+        Error: From<S::Error>,
+    {
+        self.as_writer().write_slice_raw(data, selection)
     }
 
     /// Reads a scalar dataset/attribute.
