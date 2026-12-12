@@ -626,14 +626,20 @@ impl<'a> Writer<'a> {
 
     /// Sets the dataset transfer property list (DXPL) for dataset writes.
     ///
-    /// The caller-supplied `dxpl` is never mutated.
+    /// The caller-supplied `dxpl` is **never mutated**: before each `H5Dwrite`, `hdf5-rt`
+    /// deep-copies the property list via `H5Pcopy` so HDF5's internal transfer-status
+    /// updates (e.g. selection-IO mode tracking in HDF5 1.14+) do not modify the caller's
+    /// property list.
     pub fn dxpl(mut self, dxpl: &DatasetTransfer) -> Self {
         self.dxpl = Some(dxpl.clone());
         self
     }
 
-    fn write_dxpl_id(&self) -> hid_t {
-        self.dxpl.as_ref().map_or(H5P_DEFAULT, |p| p.id())
+    fn prepare_write_dxpl(&self) -> Result<Option<PropertyList>> {
+        match self.dxpl {
+            Some(ref user_dxpl) => Ok(Some(user_dxpl.deref().copy()?)),
+            None => Ok(None),
+        }
     }
 
     fn write_from_buf<T: H5Type>(
@@ -656,7 +662,9 @@ impl<'a> Writer<'a> {
         } else {
             let fspace_id = fspace.map_or(H5S_ALL, |f| f.id());
             let mspace_id = mspace.map_or(H5S_ALL, |m| m.id());
-            h5try!(H5Dwrite(obj_id, tp_id, mspace_id, fspace_id, self.write_dxpl_id(), buf.cast()));
+            let xfer = self.prepare_write_dxpl()?;
+            let xfer_id = xfer.as_ref().map_or(H5P_DEFAULT, |p| p.id());
+            h5try!(H5Dwrite(obj_id, tp_id, mspace_id, fspace_id, xfer_id, buf.cast()));
         }
         Ok(())
     }
@@ -811,24 +819,28 @@ impl<'a> Writer<'a> {
             SelectionTransferPlan::ParticipateEmpty => {
                 let fspace_none = file_space.select_none()?;
                 let mspace_none = mem_space.select_none()?;
+                let xfer = self.prepare_write_dxpl()?;
+                let xfer_id = xfer.as_ref().map_or(H5P_DEFAULT, |p| p.id());
                 h5try!(H5Dwrite(
                     self.obj.id(),
                     mem_dtype.id(),
                     mspace_none.id(),
                     fspace_none.id(),
-                    self.write_dxpl_id(),
+                    xfer_id,
                     buf.as_ptr().cast()
                 ));
                 Ok(())
             }
             SelectionTransferPlan::TransferScalar
             | SelectionTransferPlan::TransferSimple { .. } => {
+                let xfer = self.prepare_write_dxpl()?;
+                let xfer_id = xfer.as_ref().map_or(H5P_DEFAULT, |p| p.id());
                 h5try!(H5Dwrite(
                     self.obj.id(),
                     mem_dtype.id(),
                     mem_space.id(),
                     file_space.id(),
-                    self.write_dxpl_id(),
+                    xfer_id,
                     buf.as_ptr().cast()
                 ));
                 Ok(())

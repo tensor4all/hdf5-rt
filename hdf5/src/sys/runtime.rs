@@ -1530,12 +1530,16 @@ fn detect_in_process_mpi_family() -> Option<MpiFamily> {
     None
 }
 
+fn has_non_null_symbol(lib: &Library, name: &[u8]) -> bool {
+    unsafe { lib.get::<*const c_void>(name) }.is_ok_and(|sym| !(*sym).is_null())
+}
+
 /// Handle-free detection of a candidate `libhdf5`'s MPI family via its dynamic symbol table
 /// (including `DT_NEEDED` dependencies) and filename.
 fn detect_candidate_mpi_family(lib: &Library, path: &str) -> Option<MpiFamily> {
-    let has_ompi = unsafe { lib.get::<*const c_void>(b"ompi_mpi_comm_world") }.is_ok();
-    let has_mpich = unsafe { lib.get::<*const c_void>(b"MPIR_Version_string") }.is_ok()
-        || unsafe { lib.get::<*const c_void>(b"MPID_Init") }.is_ok();
+    let has_ompi = has_non_null_symbol(lib, b"ompi_mpi_comm_world");
+    let has_mpich =
+        has_non_null_symbol(lib, b"MPIR_Version_string") || has_non_null_symbol(lib, b"MPID_Init");
     match (has_ompi, has_mpich) {
         (true, false) => Some(MpiFamily::OpenMpi),
         (false, true) => Some(MpiFamily::Mpich),
@@ -1697,12 +1701,12 @@ fn probe_candidate_library(
         return (Err(CandidateRejection::MissingCoreSymbol("H5open")), false);
     }
 
-    let has_set_fapl_mpio = unsafe { lib.get::<*const c_void>(b"H5Pset_fapl_mpio") }.is_ok();
-    let has_get_fapl_mpio = unsafe { lib.get::<*const c_void>(b"H5Pget_fapl_mpio") }.is_ok();
-    let has_set_dxpl_mpio = unsafe { lib.get::<*const c_void>(b"H5Pset_dxpl_mpio") }.is_ok();
-    let has_get_dxpl_mpio = unsafe { lib.get::<*const c_void>(b"H5Pget_dxpl_mpio") }.is_ok();
-    let has_mpio_init_fn = unsafe { lib.get::<*const c_void>(b"H5FD_mpio_init") }.is_ok();
-    let has_mpio_id_global = unsafe { lib.get::<*const c_void>(b"H5FD_MPIO_id_g") }.is_ok();
+    let has_set_fapl_mpio = has_non_null_symbol(lib, b"H5Pset_fapl_mpio");
+    let has_get_fapl_mpio = has_non_null_symbol(lib, b"H5Pget_fapl_mpio");
+    let has_set_dxpl_mpio = has_non_null_symbol(lib, b"H5Pset_dxpl_mpio");
+    let has_get_dxpl_mpio = has_non_null_symbol(lib, b"H5Pget_dxpl_mpio");
+    let has_mpio_init_fn = has_non_null_symbol(lib, b"H5FD_mpio_init");
+    let has_mpio_id_global = has_non_null_symbol(lib, b"H5FD_MPIO_id_g");
     let detected_mpi_family = detect_candidate_mpi_family(lib, path);
 
     // Pre-check MPIO symbols and MPI family via pure dlsym before calling H5get_libversion
@@ -1763,35 +1767,43 @@ fn load_mpio_symbols(
     driver_id_symbol: MpioDriverIdSymbol,
 ) -> Option<MpioSymbols> {
     unsafe {
-        let set_fapl_mpio_ptr = *lib
-            .get::<unsafe extern "C" fn(hid_t, *mut c_void, *mut c_void) -> herr_t>(
+        let set_fapl_mpio_ptr = (*lib
+            .get::<Option<unsafe extern "C" fn(hid_t, *mut c_void, *mut c_void) -> herr_t>>(
                 b"H5Pset_fapl_mpio",
             )
-            .ok()?;
-        let set_fapl_mpio_int = *lib
-            .get::<unsafe extern "C" fn(hid_t, c_int, c_int) -> herr_t>(b"H5Pset_fapl_mpio")
-            .ok()?;
-        let get_fapl_mpio_ptr = *lib
-            .get::<unsafe extern "C" fn(hid_t, *mut *mut c_void, *mut *mut c_void) -> herr_t>(
+            .ok()?)?;
+        let set_fapl_mpio_int = (*lib
+            .get::<Option<unsafe extern "C" fn(hid_t, c_int, c_int) -> herr_t>>(b"H5Pset_fapl_mpio")
+            .ok()?)?;
+        let get_fapl_mpio_ptr = (*lib
+            .get::<Option<unsafe extern "C" fn(hid_t, *mut *mut c_void, *mut *mut c_void) -> herr_t>>(
                 b"H5Pget_fapl_mpio",
             )
-            .ok()?;
-        let get_fapl_mpio_int = *lib
-            .get::<unsafe extern "C" fn(hid_t, *mut c_int, *mut c_int) -> herr_t>(
+            .ok()?)?;
+        let get_fapl_mpio_int = (*lib
+            .get::<Option<unsafe extern "C" fn(hid_t, *mut c_int, *mut c_int) -> herr_t>>(
                 b"H5Pget_fapl_mpio",
             )
-            .ok()?;
-        let set_dxpl_mpio = *lib
-            .get::<unsafe extern "C" fn(hid_t, H5FD_mpio_xfer_t) -> herr_t>(b"H5Pset_dxpl_mpio")
-            .ok()?;
-        let get_dxpl_mpio = *lib
-            .get::<unsafe extern "C" fn(hid_t, *mut H5FD_mpio_xfer_t) -> herr_t>(
+            .ok()?)?;
+        let set_dxpl_mpio = (*lib
+            .get::<Option<unsafe extern "C" fn(hid_t, H5FD_mpio_xfer_t) -> herr_t>>(
+                b"H5Pset_dxpl_mpio",
+            )
+            .ok()?)?;
+        let get_dxpl_mpio = (*lib
+            .get::<Option<unsafe extern "C" fn(hid_t, *mut H5FD_mpio_xfer_t) -> herr_t>>(
                 b"H5Pget_dxpl_mpio",
             )
-            .ok()?;
-        let mpio_init_fn =
-            lib.get::<unsafe extern "C" fn() -> hid_t>(b"H5FD_mpio_init").ok().map(|sym| *sym);
-        let mpio_id_global = lib.get::<*const hid_t>(b"H5FD_MPIO_id_g").ok().map(|sym| *sym);
+            .ok()?)?;
+        let mpio_init_fn = lib
+            .get::<Option<unsafe extern "C" fn() -> hid_t>>(b"H5FD_mpio_init")
+            .ok()
+            .and_then(|sym| *sym);
+        let mpio_id_global = lib
+            .get::<*const hid_t>(b"H5FD_MPIO_id_g")
+            .ok()
+            .filter(|sym| !(*sym).is_null())
+            .map(|sym| *sym);
 
         Some(MpioSymbols {
             set_fapl_mpio_ptr,
@@ -2001,6 +2013,7 @@ pub fn mpio_driver_id() -> Result<hid_t, LibraryInitError> {
             MpioDriverIdSymbol::H5fdMpioIdGlobal => {
                 let ptr = syms
                     .mpio_id_global
+                    .filter(|p| !p.is_null())
                     .ok_or(LibraryInitError::InvalidMpioDriverId(H5I_INVALID_HID))?;
                 let mut id = *ptr;
                 if id == H5I_INVALID_HID {

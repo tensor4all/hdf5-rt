@@ -203,7 +203,23 @@ mod parallel_mpio {
                     &["libmpi.so", "libmpi.so.40", "libmpi.so.12", "libmpich.so", "libmpi.dylib"][..]
                 }
             };
-            let lib = candidates.iter().find_map(|c| unsafe { Library::new(*c).ok() })?;
+            // Open libmpi with RTLD_GLOBAL on Unix so Open MPI's dynamically loaded MCA
+            // plugins can resolve symbols from libmpi / libopen-pal during MPI_Init.
+            let lib = candidates.iter().find_map(|c| unsafe {
+                #[cfg(unix)]
+                {
+                    libloading::os::unix::Library::open(
+                        Some(*c),
+                        libc::RTLD_LAZY | libc::RTLD_GLOBAL,
+                    )
+                    .map(Library::from)
+                    .ok()
+                }
+                #[cfg(not(unix))]
+                {
+                    Library::new(*c).ok()
+                }
+            })?;
 
             unsafe {
                 let initialized_fn: unsafe extern "C" fn(*mut c_int) -> c_int = *lib

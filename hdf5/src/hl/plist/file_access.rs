@@ -1665,7 +1665,7 @@ impl FileAccessBuilder {
                     .to_owned(),
             )
         })?;
-        crate::sys::require_latched_mpio()?;
+        let info = crate::sys::require_latched_mpio()?;
         if drv.comm.abi() != drv.info.abi() {
             return Err(crate::sys::LibraryInitError::MpiHandleAbiMismatch {
                 comm: drv.comm.abi(),
@@ -1673,8 +1673,20 @@ impl FileAccessBuilder {
             }
             .into());
         }
-        let rc = h5lock!(H5Pset_fapl_mpio(id, drv.comm, drv.info))?;
-        h5check(rc)?;
+        if let Some(family) = info.mpio.mpi_family() {
+            ensure!(
+                drv.comm.abi() == family.handle_abi(),
+                "MPI handle ABI mismatch: latched HDF5 library uses {} ({:?}), but caller supplied {:?}",
+                family,
+                family.handle_abi(),
+                drv.comm.abi()
+            );
+        }
+        h5lock!({
+            let rc = H5Pset_fapl_mpio(id, drv.comm, drv.info)?;
+            h5check(rc)?;
+            Ok::<(), Error>(())
+        })?;
         // Verify via H5Pget_driver that the FAPL actually latched the MPIO driver.
         let actual_driver = h5try!(H5Pget_driver(id));
         let expected_mpio = crate::sys::mpio_driver_id()?;
@@ -1940,9 +1952,21 @@ impl FileAccess {
     #[cfg(feature = "mpio")]
     pub unsafe fn get_mpio_handles(&self, abi: MpiHandleAbi) -> Result<(RawMpiComm, RawMpiInfo)> {
         self.verify_mpio_driver()?;
-        let (rc, comm, info) = h5lock!(H5Pget_fapl_mpio(self.id(), abi))?;
-        h5check(rc)?;
-        Ok((comm, info))
+        let info = crate::sys::require_latched_mpio()?;
+        if let Some(family) = info.mpio.mpi_family() {
+            ensure!(
+                abi == family.handle_abi(),
+                "MPI handle ABI mismatch: latched HDF5 library uses {} ({:?}), but caller requested {:?}",
+                family,
+                family.handle_abi(),
+                abi
+            );
+        }
+        h5lock!({
+            let (rc, comm, info) = H5Pget_fapl_mpio(self.id(), abi)?;
+            h5check(rc)?;
+            Ok((comm, info))
+        })
     }
 
     /// Returns `true` if this FAPL is configured with the MPIO file driver.

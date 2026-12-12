@@ -153,12 +153,15 @@ impl DatasetTransferBuilder {
     fn populate_plist(&self, id: hid_t) -> Result<()> {
         if let Some(mode) = self.mpio_xfer_mode {
             crate::sys::require_latched_mpio()?;
-            let rc = h5lock!(H5Pset_dxpl_mpio(id, mode.into())).ok_or_else(|| {
-                Error::Internal(
-                    "H5Pset_dxpl_mpio is unavailable on the loaded HDF5 library".to_owned(),
-                )
+            h5lock!({
+                let rc = H5Pset_dxpl_mpio(id, mode.into()).ok_or_else(|| {
+                    Error::Internal(
+                        "H5Pset_dxpl_mpio is unavailable on the loaded HDF5 library".to_owned(),
+                    )
+                })?;
+                h5check(rc)?;
+                Ok::<(), Error>(())
             })?;
-            h5check(rc)?;
         }
         Ok(())
     }
@@ -200,15 +203,17 @@ impl DatasetTransfer {
     /// Returns an error if the loaded HDF5 library does not support MPIO or if
     /// `H5Pget_dxpl_mpio` fails.
     pub fn get_mpio_xfer_mode(&self) -> Result<MpioTransferMode> {
-        // Ensure the library is initialized before checking capability.
-        let _ = h5lock!(());
-        crate::sys::require_latched_mpio()?;
-        let mut mode = H5FD_mpio_xfer_t::H5FD_MPIO_INDEPENDENT;
-        let rc = h5lock!(H5Pget_dxpl_mpio(self.id(), &mut mode)).ok_or_else(|| {
-            Error::Internal("H5Pget_dxpl_mpio is unavailable on the loaded HDF5 library".to_owned())
-        })?;
-        h5check(rc)?;
-        Ok(mode.into())
+        h5lock!({
+            crate::sys::require_latched_mpio()?;
+            let mut mode = H5FD_mpio_xfer_t::H5FD_MPIO_INDEPENDENT;
+            let rc = H5Pget_dxpl_mpio(self.id(), &mut mode).ok_or_else(|| {
+                Error::Internal(
+                    "H5Pget_dxpl_mpio is unavailable on the loaded HDF5 library".to_owned(),
+                )
+            })?;
+            h5check(rc)?;
+            Ok(mode.into())
+        })
     }
 
     /// Alias for [`get_mpio_xfer_mode`](Self::get_mpio_xfer_mode).
