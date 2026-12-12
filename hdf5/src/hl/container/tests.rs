@@ -313,3 +313,184 @@ pub fn test_slice_raw_honours_conversion() {
         assert_eq!(buf, [2, 3]);
     })
 }
+
+/// Pure unit tests for the collective empty-selection classification and byte-buffer helpers.
+#[test]
+pub fn test_classify_selection_transfer_and_byte_helpers() {
+    use super::{
+        check_byte_buffer_len, classify_selection_transfer, is_dense_zero_offset_hyperslab,
+        SelectionTransferPlan,
+    };
+
+    // Global extent 0 => skip payload consistently across all ranks.
+    assert_eq!(classify_selection_transfer(0, 0, false), SelectionTransferPlan::SkipGlobalEmpty);
+    assert_eq!(classify_selection_transfer(0, 0, true), SelectionTransferPlan::SkipGlobalEmpty);
+
+    // Non-empty global extent, local selection 0 => must participate with H5S_SEL_NONE.
+    assert_eq!(classify_selection_transfer(24, 0, false), SelectionTransferPlan::ParticipateEmpty);
+    assert_eq!(classify_selection_transfer(1, 0, true), SelectionTransferPlan::ParticipateEmpty);
+
+    // Non-empty selections.
+    assert_eq!(classify_selection_transfer(1, 1, true), SelectionTransferPlan::TransferScalar);
+    assert_eq!(
+        classify_selection_transfer(24, 6, false),
+        SelectionTransferPlan::TransferSimple { npoints: 6 }
+    );
+
+    // Dense 0-offset regular hyperslab checks.
+    assert!(is_dense_zero_offset_hyperslab(&[4, 6], &[0, 0], &[1, 6], &[2, 1], &[1, 6]));
+    assert!(is_dense_zero_offset_hyperslab(&[4, 6], &[0, 0], &[1, 1], &[2, 6], &[1, 1]));
+    // Non-zero start offset -> rejected.
+    assert!(!is_dense_zero_offset_hyperslab(&[4, 6], &[1, 0], &[1, 1], &[2, 6], &[1, 1]));
+    // Strided gap -> rejected.
+    assert!(!is_dense_zero_offset_hyperslab(&[4, 6], &[0, 0], &[2, 1], &[2, 6], &[1, 1]));
+    // Partial inner axis -> non-contiguous in memory -> rejected.
+    assert!(!is_dense_zero_offset_hyperslab(&[4, 6], &[0, 0], &[1, 1], &[2, 3], &[1, 1]));
+
+    // Checked byte buffer bounds (including overflow).
+    assert_eq!(check_byte_buffer_len(0, 16, 0).unwrap(), 0);
+    assert_eq!(check_byte_buffer_len(4, 8, 32).unwrap(), 32);
+    assert_eq!(check_byte_buffer_len(4, 8, 64).unwrap(), 32);
+    assert!(check_byte_buffer_len(4, 8, 31).is_err());
+    assert!(check_byte_buffer_len(usize::MAX, 2, usize::MAX).is_err());
+}
+
+/// Empty point selections, empty hyperslabs on non-empty datasets (must still enter HDF5),
+/// scalar empty point selections, and zero-extent datasets.
+#[test]
+pub fn test_slice_raw_collective_empty_selection_contract() {
+    with_tmp_path(|path| {
+        {
+            let file = File::create(&path).unwrap();
+            let ds = file.new_dataset::<i32>().shape([4, 3]).create("d2").unwrap();
+            let init: Vec<i32> = (0..12).collect();
+            ds.write_raw(&init).unwrap();
+
+            // Empty point list on non-empty 2-D dataset: previously out_shape=[] (product 1)
+            // broke this! Checked H5Sget_select_npoints sees 0 and participates via H5S_SEL_NONE.
+            let empty_pts = Selection::from(Vec::<usize>::new());
+            assert_eq!(ds.read_slice_into_raw(empty_pts.clone(), &mut [0i32; 0]).unwrap(), 0);
+            ds.write_slice_raw::<i32, _>(&[], empty_pts.clone()).unwrap();
+            // Reject non-empty buffer when selection is 0 elements.
+            let err = ds.read_slice_into_raw(empty_pts.clone(), &mut [0i32; 1]).unwrap_err();
+            assert_eq!(err.to_string(), "Buffer length (1) != selection size (0)");
+            let err = ds.write_slice_raw(&[1i32], empty_pts).unwrap_err();
+            assert_eq!(err.to_string(), "Data length (1) != selection size (0)");
+            assert_eq!(ds.read_raw::<i32>().unwrap(), init);
+
+            // Empty point list on a scalar dataset: must NOT fall into H5S_ALL!
+            let scalar = file.new_dataset::<i32>().shape(()).create("s").unwrap();
+            scalar.write_scalar(&77i32).unwrap();
+            let empty_pts = Selection::from(Vec::<usize>::new());
+            assert_eq!(scalar.read_slice_into_raw(empty_pts.clone(), &mut [0i32; 0]).unwrap(), 0);
+            scalar.write_slice_raw::<i32, _>(&[], empty_pts).unwrap();
+            assert_eq!(scalar.read_scalar::<i32>().unwrap(), 77);
+
+            // Zero-extent dataset: skips payload consistently across all ranks.
+            let zero_ds = file.new_dataset::<i32>().shape([0, 3]).create("z").unwrap();
+            assert_eq!(zero_ds.read_slice_into_raw(.., &mut [0i32; 0]).unwrap(), 0);
+            zero_ds.write_slice_raw::<i32, _>(&[], ..).unwrap();
+        }
+
+        // Reopen read-only to prove the behavioral distinction between:
+        // (a) ParticipateEmpty (non-empty global extent, 0 selected) -> STILL calls H5Dwrite
+        //     (which HDF5 rejects on a read-only file!), vs
+        // (b) SkipGlobalEmpty (global extent 0) -> skips payload transfer consistently.
+        let ro = File::open(&path).unwrap();
+        let ds = ro.dataset("d2").unwrap();
+        let err = ds.write_slice_raw::<i32, _>(&[], s![1..1, ..]).unwrap_err();
+        assert!(
+            err.stack().is_some(),
+            "ParticipateEmpty must still invoke H5Dwrite and surface HDF5 read-only error, got: {err:?}"
+        );
+        let err_pts =
+            ds.write_slice_raw::<i32, _>(&[], Selection::from(Vec::<usize>::new())).unwrap_err();
+        assert!(
+            err_pts.stack().is_some(),
+            "ParticipateEmpty with empty points must still invoke H5Dwrite, got: {err_pts:?}"
+        );
+
+        let zero_ds = ro.dataset("z").unwrap();
+        zero_ds.write_slice_raw::<i32, _>(&[], ..).unwrap();
+    });
+}
+
+/// Safe explicit-memory-type byte transfers: fixed-size packed compounds, H5S_SEL_NONE,
+/// pointer-bearing type rejection, bounds checks, and dense memory-space checks.
+#[test]
+pub fn test_raw_bytes_transfer_safety_and_compounds() {
+    use crate::hl::datatype::CompoundMember;
+    use crate::hl::plist::dataset_xfer::DatasetTransfer;
+    use hdf5_types::{VarLenArray, VarLenUnicode};
+
+    with_tmp_file(|file| {
+        // Packed {r: f64, i: f64} complex compound (16 bytes).
+        let f64_le = Datatype::from_type::<f64>().unwrap();
+        let c128 = Datatype::compound_with_size(
+            16,
+            &[
+                CompoundMember { name: "r".into(), offset: 0, datatype: f64_le.clone() },
+                CompoundMember { name: "i".into(), offset: 8, datatype: f64_le },
+            ],
+        )
+        .unwrap();
+
+        let ds = file.new_dataset_builder().empty_as(&c128).shape([4]).create("z").unwrap();
+        let fspace = ds.space().unwrap().select(1..3).unwrap();
+        let mspace = Dataspace::try_new([2]).unwrap();
+
+        let mut payload = Vec::with_capacity(32);
+        for v in [1.5_f64, -2.5_f64, 3.0_f64, 4.25_f64] {
+            payload.extend_from_slice(&v.to_ne_bytes());
+        }
+        let dxpl = DatasetTransfer::try_new().unwrap();
+        ds.as_writer().dxpl(&dxpl).write_bytes(&c128, &mspace, &fspace, &payload).unwrap();
+
+        let mut out = vec![0u8; 32];
+        let nbytes =
+            ds.as_reader().dxpl(&dxpl).read_bytes_into(&c128, &mspace, &fspace, &mut out).unwrap();
+        assert_eq!(nbytes, 32);
+        assert_eq!(out, payload);
+
+        // H5S_SEL_NONE with empty byte buffer is allowed and participates in H5Dread/H5Dwrite.
+        let fnone = ds.space().unwrap().select_none().unwrap();
+        let mnone = mspace.select_none().unwrap();
+        assert_eq!(ds.as_reader().read_bytes_into(&c128, &mnone, &fnone, &mut []).unwrap(), 0);
+        ds.as_writer().write_bytes(&c128, &mnone, &fnone, &[]).unwrap();
+
+        // Buffer too short -> error before HDF5.
+        let mut short = vec![0u8; 31];
+        assert!(ds.as_reader().read_bytes_into(&c128, &mspace, &fspace, &mut short).is_err());
+
+        // Mismatched file_space vs mem_space selection size -> error.
+        let mspace3 = Dataspace::try_new([3]).unwrap();
+        assert!(ds.as_reader().read_bytes_into(&c128, &mspace3, &fspace, &mut [0u8; 48]).is_err());
+
+        // Non-zero-offset memory selection -> rejected in safe API.
+        let mspace_offset = Dataspace::try_new([4]).unwrap().select(1..3).unwrap();
+        assert!(ds.as_reader().read_bytes_into(&c128, &mspace_offset, &fspace, &mut out).is_err());
+
+        // Dense 0-offset regular hyperslab memory selection -> accepted.
+        let mspace_prefix = Dataspace::try_new([4]).unwrap().select(0..2).unwrap();
+        let mut out2 = vec![0u8; 32];
+        assert_eq!(
+            ds.as_reader().read_bytes_into(&c128, &mspace_prefix, &fspace, &mut out2).unwrap(),
+            32
+        );
+        assert_eq!(out2, payload);
+
+        // Pointer-bearing datatypes (vlen string, vlen array, reference) must be rejected.
+        let vlen_str_dt = Datatype::from_type::<VarLenUnicode>().unwrap();
+        let vlen_arr_dt = Datatype::from_type::<VarLenArray<i32>>().unwrap();
+        let ref_dt = Datatype::from_type::<ObjectReference1>().unwrap();
+        for bad_dt in [vlen_str_dt, vlen_arr_dt, ref_dt] {
+            assert!(ds.as_reader().read_bytes_into(&bad_dt, &mnone, &fnone, &mut []).is_err());
+            assert!(ds.as_writer().write_bytes(&bad_dt, &mnone, &fnone, &[]).is_err());
+        }
+
+        // Attributes with DXPL must error.
+        let attr = ds.new_attr::<i32>().shape([1]).create("a").unwrap();
+        assert!(attr.as_writer().dxpl(&dxpl).write_raw(&[1i32]).is_err());
+        assert!(attr.as_reader().dxpl(&dxpl).read_raw::<i32>().is_err());
+    });
+}

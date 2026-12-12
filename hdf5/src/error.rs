@@ -379,6 +379,12 @@ impl From<ShapeError> for Error {
     }
 }
 
+impl From<crate::sys::LibraryInitError> for Error {
+    fn from(err: crate::sys::LibraryInitError) -> Self {
+        Self::Internal(err.to_string())
+    }
+}
+
 impl From<Error> for io::Error {
     fn from(err: Error) -> Self {
         Self::new(io::ErrorKind::Other, err)

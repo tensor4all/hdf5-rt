@@ -10,10 +10,27 @@
 //!
 //! Direct low-level bindings are also available and provided in the `hdf5-sys` crate.
 //!
-//! Requires `HDF5` library of version 1.12.0 or later. Newer versions will enable additional
-//! features of the library. Such items are marked in the documentation with a version number
-//! indicating the required version of `HDF5`. The `have-direct` and `have-parallel` features
-//! also indicates `HDF5` functionality.
+//! Requires `HDF5` library of version 1.10.4 or later. Newer versions will enable additional
+//! features of the library.
+//!
+//! # Optional Parallel HDF5 (MPIO) & MPI Threading / Lifetime Contract
+//!
+//! When using the optional `mpio` feature with a runtime-loaded parallel `libhdf5`:
+//!
+//! - **Pre-latch capability check**: call [`require_mpio`] / [`init_library`] *before* any
+//!   other `hdf5-rt` call latches `libhdf5`. If a serial `libhdf5` was already latched or no
+//!   compatible parallel `libhdf5` exists, a typed [`LibraryInitError`] is returned without
+//!   silently falling back to serial.
+//! - **MPI lifetime**: all MPIO calls—including FAPL configuration, file open/create/close,
+//!   dataset transfers, and final `Drop` of MPIO-backed HDF5 handles—must occur strictly
+//!   after `MPI_Init*` and before `MPI_Finalize`.
+//! - **MPI threading**: `hdf5_rt::sync` serializes Rust calls into HDF5 via a re-entrant
+//!   mutex, which does **not** satisfy `MPI_THREAD_SINGLE`, `MPI_THREAD_FUNNELED`'s
+//!   main-thread requirement, or `MPI_THREAD_SERIALIZED` against MPI calls made outside
+//!   `hdf5-rt`. Callers must ensure MPIO operations and final handle releases execute on
+//!   an MPI-permitted thread and follow collective close ordering across ranks.
+//! - **No hidden MPI in `Clone`/`Debug`**: cloning or `Debug`-formatting MPIO descriptors,
+//!   `FileAccess`, or `DatasetTransfer` never invokes `MPI_Comm_dup` or `H5Pget_fapl_mpio`.
 
 #![allow(clippy::pedantic)]
 #![allow(clippy::nursery)]
@@ -66,6 +83,12 @@ mod export {
             LinkInfo, LinkType, Location, LocationInfo, LocationToken, LocationType, Object,
             OpenMode, PropertyList, Reader, Writer,
         },
+        sys::{
+            has_mpio, init_library, library_info, require_mpio, require_mpio_with_family,
+            CandidateAttempt, CandidateRejection, LibraryInfo, LibraryInitError,
+            LibraryInitOptions, MpiFamily, MpiHandleAbi, MpioCapability, MpioDriverIdSymbol,
+            MpioUnavailableReason, RawMpiComm, RawMpiInfo,
+        },
     };
 
     #[cfg(feature = "1.10.0")]
@@ -92,6 +115,7 @@ mod export {
         pub use crate::hl::dataset::{Chunk, Dataset, DatasetBuilder};
         pub use crate::hl::plist::dataset_access::*;
         pub use crate::hl::plist::dataset_create::*;
+        pub use crate::hl::plist::dataset_xfer::*;
     }
 
     /// Datatype objects for defining the layout of a data element.
@@ -120,6 +144,9 @@ mod export {
         };
         pub use crate::hl::plist::dataset_access::{DatasetAccess, DatasetAccessBuilder};
         pub use crate::hl::plist::dataset_create::{DatasetCreate, DatasetCreateBuilder};
+        pub use crate::hl::plist::dataset_xfer::{
+            DatasetTransfer, DatasetTransferBuilder, MpioTransferMode,
+        };
         pub use crate::hl::plist::file_access::{FileAccess, FileAccessBuilder};
         pub use crate::hl::plist::file_create::{FileCreate, FileCreateBuilder};
         pub use crate::hl::plist::group_create::{GroupCreate, GroupCreateBuilder};
@@ -138,6 +165,10 @@ mod export {
         /// Dataset creation property lists.
         pub mod dataset_create {
             pub use crate::hl::plist::dataset_create::*;
+        }
+        /// Dataset transfer property lists.
+        pub mod dataset_xfer {
+            pub use crate::hl::plist::dataset_xfer::*;
         }
         /// File access property lists.
         pub mod file_access {

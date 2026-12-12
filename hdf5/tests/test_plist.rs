@@ -1,6 +1,3 @@
-#[cfg(feature = "mpio")]
-use std::mem;
-
 use hdf5::dataset::*;
 use hdf5::file::*;
 use hdf5::filters::Filter;
@@ -333,28 +330,27 @@ fn test_fapl_driver_split() -> hdf5::Result<()> {
 
 #[test]
 #[cfg(feature = "mpio")]
-fn test_fapl_driver_mpio() -> hdf5::Result<()> {
-    use std::os::raw::c_int;
-    use std::ptr;
-
-    use mpi_sys::{MPI_Comm_compare, MPI_Init, MPI_Initialized, MPI_CONGRUENT, RSMPI_COMM_WORLD};
-
-    let mut initialized: c_int = 1;
-    unsafe { MPI_Initialized(&mut initialized) };
-    if initialized == 0 {
-        unsafe { MPI_Init(ptr::null_mut(), ptr::null_mut()) };
-    }
-    let world_comm = unsafe { RSMPI_COMM_WORLD };
+fn test_fapl_driver_mpio_builder_without_mpi() -> hdf5::Result<()> {
+    // Constructing, cloning, and Debug-formatting MpioDriver/FileAccessBuilder must never call MPI.
+    let drv = MpioDriver::new(1_i32, 2_i32);
+    let drv_copy = drv;
+    assert_eq!(drv, drv_copy);
+    assert!(format!("{drv:?}").contains("MpioDriver"));
 
     let mut b = FileAccess::build();
-    b.mpio(world_comm, None);
+    b.mpio(1_i32, 2_i32);
+    let _cloned = b.clone();
+    assert!(format!("{b:?}").contains("Mpio"));
 
-    let driver = b.finish()?.get_driver()?;
-    println!("{:?}", driver);
-    let d = check_matches!(b.finish()?.get_driver()?, d, FileDriver::Mpio(d));
-    let mut cmp = mem::MaybeUninit::uninit();
-    unsafe { MPI_Comm_compare(d.comm, world_comm, cmp.as_mut_ptr()) };
-    assert_eq!(unsafe { cmp.assume_init() }, MPI_CONGRUENT as _);
+    // Mismatched Pointer vs Int handle ABIs must be rejected cleanly before entering C.
+    let mut mismatch = FileAccess::build();
+    mismatch.mpio(std::ptr::null_mut::<std::ffi::c_void>(), 0_i32);
+    assert!(mismatch.finish().is_err());
+
+    // On a serial libhdf5, finishing an MPIO FAPL must return a typed error (never panic or fall back).
+    if !hdf5::has_mpio() {
+        assert!(b.finish().is_err());
+    }
 
     Ok(())
 }

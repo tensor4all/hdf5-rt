@@ -48,6 +48,22 @@ pub struct FreeSection {
 }
 
 /// HDF5 file object.
+///
+/// # MPI Threading, Lifetime, and Drop Contract (MPIO Files)
+///
+/// When a `File` is opened or created with an MPIO [`FileAccess`] property list:
+/// - All MPIO operations—including file open/create, dataset transfers, metadata mutations,
+///   explicit [`File::close`], and the final [`Drop`] of the `File` or any derived HDF5
+///   [`Object`] handle that holds the last reference to an MPIO-backed file—may enter MPI.
+/// - Every such operation must execute strictly after `MPI_Init*` and before `MPI_Finalize`,
+///   on a thread permitted by the active MPI threading level (`MPI_THREAD_SINGLE`,
+///   `MPI_THREAD_FUNNELED`, `MPI_THREAD_SERIALIZED`, or `MPI_THREAD_MULTIPLE`).
+///   Note that `hdf5_rt::sync` serializes Rust calls into HDF5, but does **not**
+///   synchronize against MPI calls made outside `hdf5-rt` nor move calls onto the main
+///   thread for `MPI_THREAD_FUNNELED`.
+/// - Closing an MPIO-backed file is collective across all ranks in its communicator; drop
+///   all derived handles (`Dataset`, `Group`, `Datatype`, etc.) before closing the `File`
+///   collectively across ranks (prefer explicit [`File::close`] over implicit `Drop`).
 #[repr(transparent)]
 #[derive(Clone)]
 pub struct File(Handle);
@@ -122,6 +138,60 @@ impl File {
     /// Opens a file with custom file-access and file-creation options.
     pub fn with_options() -> FileBuilder {
         FileBuilder::new()
+    }
+
+    /// Opens or creates a file using pre-built [`FileAccess`] and optional [`FileCreate`]
+    /// property lists.
+    ///
+    /// Unlike [`FileBuilder::open_as`], this separates path validation and FAPL/FCPL
+    /// construction from entering `H5Fopen` / `H5Fcreate`, allowing MPI callers to run
+    /// rank-local validation -> collective agreement -> MPIO FAPL setup -> collective
+    /// agreement -> collective file open/create without hidden rank-local early returns.
+    ///
+    /// [`OpenMode::Append`] is explicitly disallowed when `fapl` uses the MPIO driver
+    /// because it relies on rank-local filesystem existence checks that can diverge across
+    /// ranks and deadlock collective open/create.
+    pub fn open_as_with_plists<P: AsRef<Path>>(
+        filename: P,
+        mode: OpenMode,
+        fapl: &FileAccess,
+        fcpl: Option<&FileCreate>,
+    ) -> Result<Self> {
+        let filename = filename.as_ref();
+        if mode == OpenMode::Append {
+            ensure!(
+                !fapl.is_mpio_driver()?,
+                "OpenMode::Append is not supported with the MPIO file driver because it uses rank-local filesystem checks; use Create, CreateExcl, Read, or ReadWrite after collective rank agreement"
+            );
+            match Self::open_as_with_plists(filename, OpenMode::ReadWrite, fapl, fcpl) {
+                Ok(file) => return Ok(file),
+                Err(err) => {
+                    if err.contains_minor(MinorErrorCode::NotHdf5) || filename.exists() {
+                        return Err(err);
+                    }
+                }
+            }
+        }
+        let filename = to_cstring(
+            filename.to_str().ok_or_else(|| format!("Invalid UTF-8 in file name: {filename:?}"))?,
+        )?;
+        let flags = match mode {
+            OpenMode::Read => H5F_ACC_RDONLY,
+            OpenMode::ReadSWMR => H5F_ACC_RDONLY | H5F_ACC_SWMR_READ,
+            OpenMode::ReadWrite => H5F_ACC_RDWR,
+            OpenMode::Create => H5F_ACC_TRUNC,
+            OpenMode::CreateExcl | OpenMode::Append => H5F_ACC_EXCL,
+        };
+        let fname_ptr = filename.as_ptr();
+        let fcpl_id = fcpl.map_or(H5P_DEFAULT, |p| p.id());
+        h5lock!(match mode {
+            OpenMode::Read | OpenMode::ReadWrite | OpenMode::ReadSWMR => {
+                Self::from_id(h5try!(H5Fopen(fname_ptr, flags, fapl.id())))
+            }
+            OpenMode::Create | OpenMode::CreateExcl | OpenMode::Append => {
+                Self::from_id(h5try!(H5Fcreate(fname_ptr, flags, fcpl_id, fapl.id())))
+            }
+        })
     }
 
     /// Returns the file size in bytes (or 0 if the file handle is invalid).
@@ -299,9 +369,18 @@ impl FileBuilder {
     }
 
     /// Opens a file in a given mode.
+    ///
+    /// [`OpenMode::Append`] is rejected when configured with the MPIO file driver because
+    /// it uses rank-local filesystem existence checks that can diverge across MPI ranks.
+    /// For separable collective agreement between FAPL setup and file open/create, build
+    /// the [`FileAccess`] separately and call [`File::open_as_with_plists`].
     pub fn open_as<P: AsRef<Path>>(&self, filename: P, mode: OpenMode) -> Result<File> {
         let filename = filename.as_ref();
         if mode == OpenMode::Append {
+            ensure!(
+                !self.fapl.is_mpio(),
+                "OpenMode::Append is not supported with the MPIO file driver because it uses rank-local filesystem checks; use Create, CreateExcl, Read, or ReadWrite after collective rank agreement"
+            );
             match self.open_as(filename, OpenMode::ReadWrite) {
                 Ok(file) => return Ok(file),
                 Err(err) => {

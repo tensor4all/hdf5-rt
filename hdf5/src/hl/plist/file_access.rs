@@ -46,6 +46,8 @@ use crate::sys::h5p::{
 use crate::sys::h5p::{H5Pget_fapl_direct, H5Pset_fapl_direct};
 #[cfg(feature = "mpio")]
 use crate::sys::h5p::{H5Pget_fapl_mpio, H5Pset_fapl_mpio};
+#[cfg(feature = "mpio")]
+use crate::sys::{MpiHandleAbi, RawMpiComm, RawMpiInfo};
 
 #[cfg(feature = "1.10.1")]
 use crate::sys::h5ac::{H5AC_cache_image_config_t, H5AC__CACHE_IMAGE__ENTRY_AGEOUT__NONE};
@@ -436,67 +438,71 @@ impl SplitDriver {
     }
 }
 
+/// Verifies that the driver ID returned by `H5Pget_driver` matches the expected MPIO driver ID.
+pub(crate) fn verify_mpio_driver_id(
+    actual_driver_id: hid_t,
+    expected_mpio_driver_id: hid_t,
+) -> Result<()> {
+    if expected_mpio_driver_id == H5I_INVALID_HID || expected_mpio_driver_id < 0 {
+        fail!(
+            "MPIO driver ID is invalid ({}); loaded HDF5 library does not support MPIO",
+            expected_mpio_driver_id
+        );
+    }
+    if actual_driver_id == H5I_INVALID_HID || actual_driver_id < 0 {
+        fail!("H5Pget_driver returned an invalid driver ID ({})", actual_driver_id);
+    }
+    if actual_driver_id != expected_mpio_driver_id {
+        fail!(
+            "FAPL driver verification failed after MPIO setup: H5Pget_driver returned {}, expected MPIO driver {}",
+            actual_driver_id,
+            expected_mpio_driver_id
+        );
+    }
+    Ok(())
+}
+
 #[cfg(feature = "mpio")]
 mod mpio {
-    use std::mem;
+    use super::{RawMpiComm, RawMpiInfo};
 
-    use mpi_sys::{MPI_Comm, MPI_Info};
-
-    use super::{c_int, Result};
-
-    /// MPI-I/O file driver properties.
-    #[derive(Debug)]
+    /// Borrowed MPI-I/O file driver handles for configuring a [`FileAccess`](super::FileAccess)
+    /// property list.
+    ///
+    /// # Handle Ownership & No Hidden MPI Calls
+    ///
+    /// This struct only stores borrowed raw `MPI_Comm` and `MPI_Info` handles carrying
+    /// their C ABI representation ([`RawMpiComm`] / [`RawMpiInfo`]). Constructing, cloning,
+    /// formatting (`Debug`), or dropping `MpioDriver` **never** invokes MPI (`MPI_Comm_dup`,
+    /// `MPI_Info_dup`, `MPI_Comm_free`, `MPI_Info_free`) or HDF5 (`H5Pget_fapl_mpio`).
+    ///
+    /// # MPI Threading & Lifetime Contract
+    ///
+    /// - Both `comm` and `info` must remain valid until
+    ///   [`FileAccessBuilder::finish`](super::FileAccessBuilder::finish) /
+    ///   [`FileAccessBuilder::apply`](super::FileAccessBuilder::apply) completes
+    ///   `H5Pset_fapl_mpio`.
+    /// - `info` may be either a valid `MPI_Info` or the active MPI implementation's
+    ///   `MPI_INFO_NULL` (which is non-zero on Open MPI).
+    /// - All MPIO calls (FAPL setup, file open/create/close, collective dataset transfers,
+    ///   and final drop of MPIO-backed HDF5 handles) must occur strictly after `MPI_Init*`
+    ///   and before `MPI_Finalize`, on a thread permitted by the active MPI threading level.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub struct MpioDriver {
-        /// MPI-2 communicator.
-        pub comm: MPI_Comm,
-        /// MPI-2 info object.
-        pub info: MPI_Info,
-    }
-
-    macro_rules! mpi_exec {
-        ($func:ident, $($arg:tt)*) => (
-            if unsafe { mpi_sys::$func($($arg)*) } != mpi_sys::MPI_SUCCESS as _ {
-                fail!("{} failed", stringify!($func));
-            }
-        );
+        /// Borrowed raw `MPI_Comm` handle matching the in-process `libmpi` C ABI.
+        pub comm: RawMpiComm,
+        /// Borrowed raw `MPI_Info` handle (valid `MPI_Info` or implementation `MPI_INFO_NULL`).
+        pub info: RawMpiInfo,
     }
 
     impl MpioDriver {
-        pub(crate) fn try_new(comm: MPI_Comm, info: Option<MPI_Info>) -> Result<Self> {
-            let mut comm_dup = unsafe { mem::zeroed() };
-            let mut info_dup = unsafe { mem::zeroed() };
-            mpi_exec!(MPI_Comm_dup, comm, &mut comm_dup);
-            if let Some(info) = info {
-                mpi_exec!(MPI_Info_dup, info, &mut info_dup);
-            } else {
-                mpi_exec!(MPI_Info_create, &mut info_dup);
-            }
-            Ok(Self { comm: comm_dup, info: info_dup })
-        }
-    }
-
-    impl Clone for MpioDriver {
-        fn clone(&self) -> Self {
-            unsafe {
-                let mut comm_dup = mem::zeroed();
-                mpi_sys::MPI_Comm_dup(self.comm, &mut comm_dup);
-                let mut info_dup = mem::zeroed();
-                mpi_sys::MPI_Info_dup(self.info, &mut info_dup);
-                Self { comm: comm_dup, info: info_dup }
-            }
-        }
-    }
-
-    impl Drop for MpioDriver {
-        fn drop(&mut self) {
-            let mut finalized: c_int = 1;
-            unsafe {
-                let code = mpi_sys::MPI_Finalized(&mut finalized);
-                if code == mpi_sys::MPI_SUCCESS as _ && finalized == 0 {
-                    mpi_sys::MPI_Info_free(&mut self.info);
-                    mpi_sys::MPI_Comm_free(&mut self.comm);
-                }
-            }
+        /// Wraps borrowed raw `MPI_Comm` and `MPI_Info` handles without calling MPI.
+        pub fn new<C, I>(comm: C, info: I) -> Self
+        where
+            C: Into<RawMpiComm>,
+            I: Into<RawMpiInfo>,
+        {
+            Self { comm: comm.into(), info: info.into() }
         }
     }
 }
@@ -541,8 +547,13 @@ pub enum FileDriver {
     /// Special case of the Multi driver that stores metadata and raw data in separate files.
     Split(SplitDriver),
     /// Uses the MPI standard for communication and I/O.
+    ///
+    /// When returned by [`FileAccess::get_driver`] / [`FileAccess::driver`], the payload is
+    /// `None` so single-rank queries and `Debug` formatting never call collective
+    /// `H5Pget_fapl_mpio` / `MPI_Comm_dup`. Call [`FileAccess::get_mpio_handles`] explicitly
+    /// when collective handle retrieval is needed.
     #[cfg(feature = "mpio")]
-    Mpio(MpioDriver),
+    Mpio(Option<MpioDriver>),
     /// SEC2 except data is accessed synchronously without being cached by the system.
     #[cfg(feature = "have-direct")]
     Direct(DirectDriver),
@@ -1181,6 +1192,12 @@ impl FileAccessBuilder {
         let v = plist.get_chunk_cache()?;
         builder.chunk_cache(v.nslots, v.nbytes, v.w0);
         let drv = plist.get_driver()?;
+        #[cfg(feature = "mpio")]
+        if matches!(drv, FileDriver::Mpio(None)) {
+            fail!(
+                "cannot construct FileAccessBuilder from an MPIO FileAccess without explicit MPI handles; pass the FileAccess directly via File::open_as_with_plists or configure a new builder with FileAccessBuilder::mpio(comm, info)"
+            );
+        }
         builder.driver(&drv);
         builder.gc_references(plist.get_gc_references()?);
         builder.small_data_block_size(plist.get_small_data_block_size()?);
@@ -1495,11 +1512,40 @@ impl FileAccessBuilder {
         self.driver(&FileDriver::Split(SplitDriver::default()))
     }
 
-    /// Sets the file driver to MPI-I/O and configures it.
+    /// Sets the file driver to MPI-I/O using borrowed raw `MPI_Comm` and `MPI_Info` handles.
+    ///
+    /// Calling this method stores the borrowed handles without invoking MPI or HDF5;
+    /// `H5Pset_fapl_mpio` and post-setup `H5Pget_driver` verification run only when
+    /// [`finish`](Self::finish) or [`apply`](Self::apply) is called.
+    ///
+    /// Pass the active MPI implementation's `MPI_INFO_NULL` (not necessarily `0`) when no
+    /// custom `MPI_Info` hints are needed.
+    ///
+    /// # MPI Threading & Lifetime Contract
+    ///
+    /// - `comm` and `info` must remain valid until [`finish`](Self::finish) / [`apply`](Self::apply)
+    ///   completes, and must use the same C handle ABI (`Pointer` on Open MPI, `Int` on MPICH)
+    ///   as the in-process `libmpi` used by the runtime-loaded parallel `libhdf5`.
+    /// - All MPIO calls and final drops of MPIO-backed handles must occur strictly between
+    ///   `MPI_Init*` and `MPI_Finalize`, on a thread permitted by the active MPI threading level.
     #[cfg(feature = "mpio")]
-    pub fn mpio(&mut self, comm: mpi_sys::MPI_Comm, info: Option<mpi_sys::MPI_Info>) -> &mut Self {
-        // We use .unwrap() here since MPI will almost surely terminate the process anyway.
-        self.driver(&FileDriver::Mpio(MpioDriver::try_new(comm, info).unwrap()))
+    pub fn mpio<C, I>(&mut self, comm: C, info: I) -> &mut Self
+    where
+        C: Into<RawMpiComm>,
+        I: Into<RawMpiInfo>,
+    {
+        self.driver(&FileDriver::Mpio(Some(MpioDriver::new(comm, info))))
+    }
+
+    pub(crate) fn is_mpio(&self) -> bool {
+        #[cfg(feature = "mpio")]
+        {
+            matches!(self.file_driver, Some(FileDriver::Mpio(_)))
+        }
+        #[cfg(not(feature = "mpio"))]
+        {
+            false
+        }
     }
 
     /// Sets the file driver to Direct and configures it.
@@ -1612,8 +1658,27 @@ impl FileAccessBuilder {
     }
 
     #[cfg(feature = "mpio")]
-    fn set_mpio(id: hid_t, drv: &MpioDriver) -> Result<()> {
-        h5try!(H5Pset_fapl_mpio(id, drv.comm, drv.info));
+    fn set_mpio(id: hid_t, drv: Option<&MpioDriver>) -> Result<()> {
+        let drv = drv.ok_or_else(|| {
+            Error::Internal(
+                "cannot configure MPIO driver without borrowed MPI_Comm and MPI_Info handles; call FileAccessBuilder::mpio(comm, info) explicitly"
+                    .to_owned(),
+            )
+        })?;
+        crate::sys::require_latched_mpio()?;
+        if drv.comm.abi() != drv.info.abi() {
+            return Err(crate::sys::LibraryInitError::MpiHandleAbiMismatch {
+                comm: drv.comm.abi(),
+                info: drv.info.abi(),
+            }
+            .into());
+        }
+        let rc = h5lock!(H5Pset_fapl_mpio(id, drv.comm, drv.info))?;
+        h5check(rc)?;
+        // Verify via H5Pget_driver that the FAPL actually latched the MPIO driver.
+        let actual_driver = h5try!(H5Pget_driver(id));
+        let expected_mpio = crate::sys::mpio_driver_id()?;
+        verify_mpio_driver_id(actual_driver, expected_mpio)?;
         Ok(())
     }
 
@@ -1648,7 +1713,7 @@ impl FileAccessBuilder {
             }
             #[cfg(feature = "mpio")]
             FileDriver::Mpio(drv) => {
-                Self::set_mpio(id, drv)?;
+                Self::set_mpio(id, drv.as_ref())?;
             }
             #[cfg(feature = "have-direct")]
             FileDriver::Direct(drv) => {
@@ -1856,13 +1921,49 @@ impl FileAccess {
         drv.validate().map(|()| drv)
     }
 
-    #[doc(hidden)]
+    /// Retrieves duplicated `MPI_Comm` and `MPI_Info` handles from an MPIO FAPL via
+    /// `H5Pget_fapl_mpio`.
+    ///
+    /// # Collective Behavior & Caller Free Responsibility
+    ///
+    /// `H5Pget_fapl_mpio` enters collective `MPI_Comm_dup` across all ranks in the
+    /// communicator and duplicates any non-null `MPI_Info`. The caller takes ownership of
+    /// the returned handles and **must** free them (`MPI_Comm_free`, and `MPI_Info_free`
+    /// if the info is not `MPI_INFO_NULL`) before `MPI_Finalize`.
+    ///
+    /// # Safety
+    ///
+    /// `abi` must match the C `MPI_Comm` / `MPI_Info` handle width of the in-process
+    /// `libmpi` used by the loaded parallel `libhdf5`. Must be called collectively by all
+    /// ranks in the communicator, strictly between `MPI_Init*` and `MPI_Finalize`, on an
+    /// MPI-permitted thread.
     #[cfg(feature = "mpio")]
-    fn get_mpio(&self) -> Result<MpioDriver> {
-        let mut comm = mem::MaybeUninit::<mpi_sys::MPI_Comm>::uninit();
-        let mut info = mem::MaybeUninit::<mpi_sys::MPI_Info>::uninit();
-        h5try!(H5Pget_fapl_mpio(self.id(), comm.as_mut_ptr(), info.as_mut_ptr()));
-        Ok(unsafe { MpioDriver { comm: comm.assume_init(), info: info.assume_init() } })
+    pub unsafe fn get_mpio_handles(&self, abi: MpiHandleAbi) -> Result<(RawMpiComm, RawMpiInfo)> {
+        self.verify_mpio_driver()?;
+        let (rc, comm, info) = h5lock!(H5Pget_fapl_mpio(self.id(), abi))?;
+        h5check(rc)?;
+        Ok((comm, info))
+    }
+
+    /// Returns `true` if this FAPL is configured with the MPIO file driver.
+    ///
+    /// This performs a local `H5Pget_driver` query and never invokes MPI or `H5Pget_fapl_mpio`.
+    pub fn is_mpio_driver(&self) -> Result<bool> {
+        let drv_id = h5try!(H5Pget_driver(self.id()));
+        match crate::sys::mpio_driver_id() {
+            Ok(mpio_id) => Ok(mpio_id != H5I_INVALID_HID && drv_id == mpio_id),
+            Err(_) => Ok(false),
+        }
+    }
+
+    /// Verifies via `H5Pget_driver` that this FAPL uses the MPIO file driver.
+    ///
+    /// Returns an error if the loaded HDF5 library does not support MPIO or if
+    /// `H5Pget_driver` returns a different driver ID (such as SEC2 or Core).
+    pub fn verify_mpio_driver(&self) -> Result<()> {
+        let drv_id = h5try!(H5Pget_driver(self.id()));
+        let expected_mpio = crate::sys::mpio_driver_id()?;
+        verify_mpio_driver_id(drv_id, expected_mpio)
     }
 
     #[doc(hidden)]
@@ -1877,8 +1978,12 @@ impl FileAccess {
         let drv_id = h5try!(H5Pget_driver(self.id()));
         #[cfg(feature = "mpio")]
         {
-            if drv_id == *H5FD_MPIO {
-                return self.get_mpio().map(FileDriver::Mpio);
+            let mpio_id = *H5FD_MPIO;
+            if mpio_id != H5I_INVALID_HID && drv_id == mpio_id {
+                // Never call H5Pget_fapl_mpio here: it performs collective MPI_Comm_dup and
+                // returns owned handles, which would deadlock or leak during single-rank
+                // inspection / Debug formatting.
+                return Ok(FileDriver::Mpio(None));
             }
         }
         #[cfg(feature = "have-direct")]
