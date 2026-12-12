@@ -1898,11 +1898,21 @@ pub fn init_library(options: &LibraryInitOptions) -> Result<LibraryInfo, Library
             MpioCapability::Unavailable(_) => None,
         };
 
-        // Initialize HDF5 before publishing RUNTIME_STATE so concurrent readers never observe
-        // an uninitialized library or half-populated metadata.
-        unsafe {
-            if let Ok(h5open) = leaked.get::<unsafe extern "C" fn() -> herr_t>(b"H5open") {
-                h5open();
+        // Disable HDF5's atexit(H5_term_library) handler BEFORE H5open() runs so process
+        // exit never tears down HDF5 while handles/threads are still live, then initialize
+        // HDF5 before publishing RUNTIME_STATE so concurrent readers never observe an
+        // uninitialized library or half-populated metadata.
+        {
+            let _lock_guard = LOCK.lock();
+            unsafe {
+                if let Ok(h5dont_atexit) =
+                    leaked.get::<unsafe extern "C" fn() -> herr_t>(b"H5dont_atexit")
+                {
+                    h5dont_atexit();
+                }
+                if let Ok(h5open) = leaked.get::<unsafe extern "C" fn() -> herr_t>(b"H5open") {
+                    h5open();
+                }
             }
         }
 

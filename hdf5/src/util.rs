@@ -50,7 +50,7 @@ pub fn string_to_fixed_bytes(s: &str, buf: &mut [c_char]) {
 /// `mem` must point to memory allocated by HDF5.
 pub unsafe fn h5_free_memory(mem: *mut c_void) {
     use crate::sys::h5::H5free_memory;
-    unsafe { H5free_memory(mem) };
+    h5lock!(H5free_memory(mem));
 }
 
 /// # Safety
