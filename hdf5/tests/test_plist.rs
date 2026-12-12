@@ -332,19 +332,21 @@ fn test_fapl_driver_split() -> hdf5::Result<()> {
 #[cfg(feature = "mpio")]
 fn test_fapl_driver_mpio_builder_without_mpi() -> hdf5::Result<()> {
     // Constructing, cloning, and Debug-formatting MpioDriver/FileAccessBuilder must never call MPI.
-    let drv = MpioDriver::new(1_i32, 2_i32);
+    let drv = unsafe { MpioDriver::new(1_i32, 2_i32) };
     let drv_copy = drv;
     assert_eq!(drv, drv_copy);
+    assert_eq!(drv.comm(), hdf5::RawMpiComm::Int(1_i32));
+    assert_eq!(drv.info(), hdf5::RawMpiInfo::Int(2_i32));
     assert!(format!("{drv:?}").contains("MpioDriver"));
 
     let mut b = FileAccess::build();
-    b.mpio(1_i32, 2_i32);
+    unsafe { b.mpio(1_i32, 2_i32) };
     let _cloned = b.clone();
     assert!(format!("{b:?}").contains("Mpio"));
 
     // Mismatched Pointer vs Int handle ABIs must be rejected cleanly before entering C.
     let mut mismatch = FileAccess::build();
-    mismatch.mpio(std::ptr::null_mut::<std::ffi::c_void>(), 0_i32);
+    unsafe { mismatch.mpio(std::ptr::null_mut::<std::ffi::c_void>(), 0_i32) };
     assert!(mismatch.finish().is_err());
 
     // On a serial libhdf5, finishing an MPIO FAPL must return a typed error (never panic or fall back).

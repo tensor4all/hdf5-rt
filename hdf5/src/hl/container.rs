@@ -340,28 +340,25 @@ impl<'a> Reader<'a> {
         if let Some(ndim) = D::NDIM {
             let out_ndim = out_shape.len();
             ensure!(ndim == out_ndim, "Selection ndim ({}) != array ndim ({})", out_ndim, ndim);
-        } else {
-            ensure!(
-                out_size == fsize,
-                "Selected size mismatch: {} != {} (shouldn't happen)",
-                out_size,
-                fsize
-            );
         }
+        ensure!(
+            out_size == fsize,
+            "Selected size mismatch: {} != {} (shouldn't happen)",
+            out_size,
+            fsize
+        );
 
         let global_extent = obj_space.checked_extent_size()?;
         match classify_selection_transfer(global_extent, fsize, obj_space.is_scalar()) {
-            SelectionTransferPlan::SkipGlobalEmpty => Ok(unsafe {
-                Array::from_shape_vec_unchecked(out_shape, vec![]).into_dimensionality()?
-            }),
+            SelectionTransferPlan::SkipGlobalEmpty => {
+                Ok(ArrayD::from_shape_vec(out_shape, vec![])?.into_dimensionality()?)
+            }
             SelectionTransferPlan::ParticipateEmpty => {
                 let fspace_none = fspace.select_none()?;
                 let mspace_none = make_empty_memory_space()?;
                 let mut empty: Vec<T> = Vec::new();
                 self.read_into_buf(empty.as_mut_ptr(), Some(&fspace_none), Some(&mspace_none))?;
-                Ok(unsafe {
-                    Array::from_shape_vec_unchecked(out_shape, vec![]).into_dimensionality()?
-                })
+                Ok(ArrayD::from_shape_vec(out_shape, vec![])?.into_dimensionality()?)
             }
             SelectionTransferPlan::TransferScalar => self.read(),
             SelectionTransferPlan::TransferSimple { npoints } => {
@@ -698,18 +695,18 @@ impl<'a> Writer<'a> {
             ensure!(ndim == out_ndim, "Selection ndim ({}) != array ndim ({})", out_ndim, ndim);
         } else {
             ensure!(
-                out_size == fsize,
-                "Selected size mismatch: {} != {} (shouldn't happen)",
-                out_size,
-                fsize
-            );
-            ensure!(
                 view.shape() == out_shape.as_slice(),
                 "Shape mismatch: memory ({:?}) != destination ({:?})",
                 view.shape(),
                 out_shape
             );
         }
+        ensure!(
+            out_size == fsize,
+            "Selected size mismatch: {} != {} (shouldn't happen)",
+            out_size,
+            fsize
+        );
 
         let global_extent = obj_space.checked_extent_size()?;
         match classify_selection_transfer(global_extent, fsize, obj_space.is_scalar()) {

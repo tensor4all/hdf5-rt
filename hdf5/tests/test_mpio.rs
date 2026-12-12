@@ -418,12 +418,22 @@ mod parallel_mpio {
     }
 
     /// Runs the full MPIO integration scenario when a parallel `libhdf5` is available on the
-    /// host; skips loudly with a printed reason when absent (never fakes a pass).
+    /// host; skips loudly with a printed reason when absent, except when
+    /// `HDF5_RT_MPIO_TEST_DIR` is set (CI / `mpirun` mode), in which case missing parallel
+    /// HDF5 or MPI fails the test loudly instead of skipping.
     #[test]
     fn test_mpio_parallel_collective_and_coexistence() {
+        let shared_dir = env::var("HDF5_RT_MPIO_TEST_DIR").ok();
+        let require_run = shared_dir.is_some();
+
         let info = match hdf5::require_mpio(None) {
             Ok(info) => info,
             Err(err) => {
+                if require_run {
+                    panic!(
+                        "HDF5_RT_MPIO_TEST_DIR is set, refusing to skip test_mpio_parallel_collective_and_coexistence: no parallel libhdf5 available ({err})"
+                    );
+                }
                 eprintln!(
                     "SKIPPED test_mpio_parallel_collective_and_coexistence: no parallel libhdf5 available on this host ({err})"
                 );
@@ -432,6 +442,12 @@ mod parallel_mpio {
         };
 
         let Some(mpi) = DynMpi::load_and_init(info.mpio.mpi_family()) else {
+            if require_run {
+                panic!(
+                    "HDF5_RT_MPIO_TEST_DIR is set, refusing to skip test_mpio_parallel_collective_and_coexistence: parallel libhdf5 loaded from '{}', but matching libmpi could not be initialized",
+                    info.path
+                );
+            }
             eprintln!(
                 "SKIPPED test_mpio_parallel_collective_and_coexistence: parallel libhdf5 loaded from '{}', but matching libmpi could not be initialized",
                 info.path
@@ -447,7 +463,6 @@ mod parallel_mpio {
         let mut custom_info = mpi.info_create_with_hint("cb_buffer_size", "1048576");
 
         // Shared file path across ranks (use env override under mpirun, else tempdir on rank 0 / single rank).
-        let shared_dir = env::var("HDF5_RT_MPIO_TEST_DIR").ok();
         let _tmp_guard =
             if shared_dir.is_none() { Some(tempfile::tempdir().unwrap()) } else { None };
         let path = match (&shared_dir, &_tmp_guard) {
@@ -457,7 +472,8 @@ mod parallel_mpio {
         };
 
         // Verify FAPL setup with MPI_INFO_NULL and with non-null MPI_Info.
-        let fapl_null_info = FileAccess::build().mpio(dup_comm, mpi.info_null).finish().unwrap();
+        let fapl_null_info =
+            unsafe { FileAccess::build().mpio(dup_comm, mpi.info_null) }.finish().unwrap();
         assert!(fapl_null_info.is_mpio_driver().unwrap());
         fapl_null_info.verify_mpio_driver().unwrap();
         assert!(matches!(fapl_null_info.get_driver().unwrap(), FileDriver::Mpio(None)));
@@ -476,7 +492,7 @@ mod parallel_mpio {
             mpi.info_free(&mut got_info);
         }
 
-        let fapl = FileAccess::build().mpio(dup_comm, custom_info).finish().unwrap();
+        let fapl = unsafe { FileAccess::build().mpio(dup_comm, custom_info) }.finish().unwrap();
         fapl.verify_mpio_driver().unwrap();
 
         // OpenMode::Append must be rejected on an MPIO FAPL before touching the filesystem.

@@ -494,3 +494,19 @@ pub fn test_raw_bytes_transfer_safety_and_compounds() {
         assert!(attr.as_reader().dxpl(&dxpl).read_raw::<i32>().is_err());
     });
 }
+
+/// 0-D (`Ix0`) array reads/writes with empty selections (`Selection::from(Vec::new())` or
+/// `Extents::Null`) must return `Err` rather than constructing a dangling 0-D array.
+#[test]
+pub fn test_read_write_slice_rejects_0d_empty_selections() {
+    with_tmp_file(|file| {
+        let ds = file.new_dataset::<i32>().shape([4, 3]).create("d2").unwrap();
+        let empty_pts = Selection::from(Vec::<usize>::new());
+        assert!(ds.read_slice::<i32, _, ndarray::Ix0>(empty_pts.clone()).is_err());
+        assert!(ds.write_slice(ndarray::arr0(42i32).view(), empty_pts).is_err());
+
+        let null_ds = file.new_dataset::<i32>().shape(Extents::Null).create("null_ds").unwrap();
+        assert!(null_ds.read_slice::<i32, _, ndarray::Ix0>(..).is_err());
+        assert!(null_ds.write_slice(ndarray::arr0(42i32).view(), ..).is_err());
+    });
+}

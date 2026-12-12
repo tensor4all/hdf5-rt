@@ -3040,6 +3040,12 @@ hdf5_function!(
 
 /// `H5Pset_fapl_mpio` for pointer-ABI MPI handles (e.g. Open MPI).
 /// Returns `None` if the loaded library does not support MPIO.
+///
+/// # Safety
+///
+/// The latched parallel `libhdf5` must use pointer-sized MPI handles, `fapl_id` must be a
+/// valid FAPL identifier, `comm`/`info` must be valid MPI handles (or `MPI_INFO_NULL`), and
+/// MPI must be initialized on a permitted thread.
 pub unsafe fn H5Pset_fapl_mpio_ptr(
     fapl_id: hid_t,
     comm: *mut c_void,
@@ -3051,6 +3057,12 @@ pub unsafe fn H5Pset_fapl_mpio_ptr(
 
 /// `H5Pset_fapl_mpio` for `c_int`-ABI MPI handles (e.g. MPICH).
 /// Returns `None` if the loaded library does not support MPIO.
+///
+/// # Safety
+///
+/// The latched parallel `libhdf5` must use `c_int`-sized MPI handles, `fapl_id` must be a
+/// valid FAPL identifier, `comm`/`info` must be valid MPI handles (or `MPI_INFO_NULL`), and
+/// MPI must be initialized on a permitted thread.
 pub unsafe fn H5Pset_fapl_mpio_int(fapl_id: hid_t, comm: c_int, info: c_int) -> Option<herr_t> {
     let syms = RUNTIME_STATE.get()?.mpio_symbols.as_ref()?;
     Some((syms.set_fapl_mpio_int)(fapl_id, comm, info))
@@ -3061,6 +3073,12 @@ pub unsafe fn H5Pset_fapl_mpio_int(fapl_id: hid_t, comm: c_int, info: c_int) -> 
 /// Returns `Err(LibraryInitError::MpiHandleAbiMismatch)` if `comm` and `info` have
 /// different ABIs, or `Err(LibraryInitError::AlreadyLatchedWithoutMpio)` /
 /// `Err(LibraryInitError::NotInitialized)` if MPIO is unavailable.
+///
+/// # Safety
+///
+/// `comm` and `info` must be valid MPI handles (or `MPI_INFO_NULL`) matching the C handle
+/// ABI of the in-process `libmpi` used by the latched parallel `libhdf5`, `fapl_id` must be
+/// a valid FAPL identifier, and MPI must be initialized on a permitted thread.
 pub unsafe fn H5Pset_fapl_mpio(
     fapl_id: hid_t,
     comm: RawMpiComm,
@@ -3091,6 +3109,12 @@ pub unsafe fn H5Pset_fapl_mpio(
 
 /// `H5Pget_fapl_mpio` for pointer-ABI MPI handles (e.g. Open MPI).
 /// Returns `None` if the loaded library does not support MPIO.
+///
+/// # Safety
+///
+/// The latched parallel `libhdf5` must use pointer-sized MPI handles, `comm`/`info` must be
+/// valid writable out-pointers (or null if ignored by HDF5), and this collective call must
+/// run between `MPI_Init*` and `MPI_Finalize` on a permitted thread.
 pub unsafe fn H5Pget_fapl_mpio_ptr(
     fapl_id: hid_t,
     comm: *mut *mut c_void,
@@ -3102,6 +3126,12 @@ pub unsafe fn H5Pget_fapl_mpio_ptr(
 
 /// `H5Pget_fapl_mpio` for `c_int`-ABI MPI handles (e.g. MPICH).
 /// Returns `None` if the loaded library does not support MPIO.
+///
+/// # Safety
+///
+/// The latched parallel `libhdf5` must use `c_int`-sized MPI handles, `comm`/`info` must be
+/// valid writable out-pointers (or null if ignored by HDF5), and this collective call must
+/// run between `MPI_Init*` and `MPI_Finalize` on a permitted thread.
 pub unsafe fn H5Pget_fapl_mpio_int(
     fapl_id: hid_t,
     comm: *mut c_int,
@@ -3153,6 +3183,11 @@ pub unsafe fn H5Pget_fapl_mpio(
 
 /// `H5Pset_dxpl_mpio` - sets the MPI-IO dataset transfer mode (`H5FD_mpio_xfer_t`).
 /// Returns `None` if the loaded library does not support MPIO.
+///
+/// # Safety
+///
+/// `dxpl_id` must be a valid HDF5 dataset transfer property list identifier, and HDF5 calls
+/// must be synchronized via [`LOCK`].
 pub unsafe fn H5Pset_dxpl_mpio(dxpl_id: hid_t, xfer_mode: H5FD_mpio_xfer_t) -> Option<herr_t> {
     let syms = RUNTIME_STATE.get()?.mpio_symbols.as_ref()?;
     Some((syms.set_dxpl_mpio)(dxpl_id, xfer_mode))
@@ -3160,6 +3195,11 @@ pub unsafe fn H5Pset_dxpl_mpio(dxpl_id: hid_t, xfer_mode: H5FD_mpio_xfer_t) -> O
 
 /// `H5Pget_dxpl_mpio` - queries the MPI-IO dataset transfer mode (`H5FD_mpio_xfer_t`).
 /// Returns `None` if the loaded library does not support MPIO.
+///
+/// # Safety
+///
+/// `dxpl_id` must be a valid HDF5 dataset transfer property list identifier, `xfer_mode` must
+/// be a valid writable pointer, and HDF5 calls must be synchronized via [`LOCK`].
 pub unsafe fn H5Pget_dxpl_mpio(dxpl_id: hid_t, xfer_mode: *mut H5FD_mpio_xfer_t) -> Option<herr_t> {
     let syms = RUNTIME_STATE.get()?.mpio_symbols.as_ref()?;
     Some((syms.get_dxpl_mpio)(dxpl_id, xfer_mode))

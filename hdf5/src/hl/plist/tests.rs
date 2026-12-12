@@ -150,7 +150,7 @@ pub fn test_file_open_as_with_plists_and_mpio_append_rejection() {
     with_tmp_path(|path| {
         // OpenMode::Append with MPIO must be rejected before any filesystem/MPI call.
         let err = FileBuilder::new()
-            .with_fapl(|p| p.mpio(0_i32, 0_i32))
+            .with_fapl(|p| unsafe { p.mpio(0_i32, 0_i32) })
             .open_as(&path, OpenMode::Append)
             .unwrap_err();
         assert!(
