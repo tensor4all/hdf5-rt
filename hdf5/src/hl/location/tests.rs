@@ -230,3 +230,48 @@ pub fn test_copy_with_link_create_intermediate_groups() {
         })
     })
 }
+
+#[test]
+pub fn test_concurrent_location_info_and_open_by_token() {
+    use std::sync::{Arc, Barrier};
+    use std::thread;
+
+    const NTHREADS: usize = 4;
+    const ITERS: usize = 20;
+    let barrier = Arc::new(Barrier::new(NTHREADS));
+
+    let handles: Vec<_> = (0..NTHREADS)
+        .map(|tid| {
+            let barrier = Arc::clone(&barrier);
+            thread::spawn(move || {
+                barrier.wait();
+                for iter in 0..ITERS {
+                    with_tmp_path(|path| {
+                        let file = File::create(path).unwrap();
+                        let gname = format!("g_{tid}_{iter}");
+                        let group = file.create_group(&gname).unwrap();
+                        let ds = group.new_dataset::<i32>().shape([4]).create("d").unwrap();
+                        ds.write(&[1, 2, 3, 4]).unwrap();
+
+                        let g_info = group.loc_info().unwrap();
+                        assert_eq!(g_info.loc_type, LocationType::Group);
+                        let g_by_name = file.loc_info_by_name(&gname).unwrap();
+                        assert_eq!(g_by_name.loc_type, LocationType::Group);
+                        let reopened = file.open_by_token(g_by_name.token).unwrap();
+                        assert_eq!(reopened.name(), format!("/{gname}"));
+
+                        let d_info = ds.loc_info().unwrap();
+                        assert_eq!(d_info.loc_type, LocationType::Dataset);
+                        let d_reopened = file.open_by_token(d_info.token).unwrap();
+                        assert_eq!(d_reopened.name(), format!("/{gname}/d"));
+                        assert!(file.loc_info_by_name("nonexistent").is_err());
+                    });
+                }
+            })
+        })
+        .collect();
+
+    for handle in handles {
+        handle.join().expect("concurrent location_info thread panicked");
+    }
+}

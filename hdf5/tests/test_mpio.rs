@@ -153,6 +153,40 @@ fn test_subprocess_concurrent_first_init_atomic() {
     run_subprocess_case("test_subprocess_concurrent_first_init_atomic", "concurrent_init");
 }
 
+#[test]
+fn test_subprocess_init_disables_hdf5_atexit() {
+    if env::var(SUBPROCESS_ENV).ok().as_deref() == Some("dont_atexit") {
+        hdf5::init_library(&hdf5::LibraryInitOptions::new())
+            .expect("init_library should load system HDF5");
+        // Intentionally leak a live HDF5 property list handle across process exit:
+        // H5dont_atexit must have run BEFORE H5open inside init_library so exit()
+        // never triggers HDF5's H5_term_library infinite loop or H5FL crash.
+        let fapl = hdf5::file::FileAccess::try_new().unwrap();
+        std::mem::forget(fapl);
+        return;
+    }
+
+    let exe = env::current_exe().expect("failed to locate test binary");
+    let output = Command::new(exe)
+        .arg("--exact")
+        .arg("test_subprocess_init_disables_hdf5_atexit")
+        .arg("--nocapture")
+        .env(SUBPROCESS_ENV, "dont_atexit")
+        .output()
+        .expect("failed to spawn subprocess test");
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "subprocess exited unsuccessfully ({})\n--- stderr ---\n{stderr}",
+        output.status
+    );
+    assert!(
+        !stderr.contains("infinite loop closing library"),
+        "HDF5 atexit handler ran despite H5dont_atexit:\n{stderr}"
+    );
+}
+
 #[cfg(feature = "mpio")]
 mod parallel_mpio {
     use super::*;

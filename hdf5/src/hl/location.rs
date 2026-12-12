@@ -572,14 +572,13 @@ pub(crate) fn H5O_get_info(loc_id: hid_t, full: bool) -> Result<LocationInfo> {
     } else {
         // HDF5 < 1.12: H5Oget_info1 has no fields parameter and returns a legacy layout.
         let mut info_buf: MaybeUninit<H5O_info1_t> = MaybeUninit::uninit();
-        let result = unsafe { H5Oget_info1(loc_id, info_buf.as_mut_ptr()) };
-        match result {
-            Some(ret) if ret >= 0 => {
-                Ok(LocationInfo::from_info1(unsafe { info_buf.assume_init() }))
+        h5lock!({
+            match H5Oget_info1(loc_id, info_buf.as_mut_ptr()) {
+                Some(ret) if ret >= 0 => Ok(LocationInfo::from_info1(info_buf.assume_init())),
+                Some(_) => Err(Error::query()?),
+                None => fail!("H5Oget_info1 not available"),
             }
-            Some(_) => Err(Error::query()?),
-            None => fail!("H5Oget_info1 not available"),
-        }
+        })
     }
 }
 
@@ -596,15 +595,13 @@ fn H5O_get_info_by_name(loc_id: hid_t, name: *const c_char, _full: bool) -> Resu
         // Note: H5Oget_info_by_name1 does NOT have a fields parameter (only 4 params)
         let mut info_buf: MaybeUninit<H5O_info1_t> = MaybeUninit::uninit();
         let info_ptr = info_buf.as_mut_ptr();
-        let result = unsafe { H5Oget_info_by_name1(loc_id, name, info_ptr, H5P_DEFAULT) };
-        match result {
-            Some(ret) if ret >= 0 => {
-                let info = unsafe { info_buf.assume_init() };
-                Ok(LocationInfo::from_info1(info))
+        h5lock!({
+            match H5Oget_info_by_name1(loc_id, name, info_ptr, H5P_DEFAULT) {
+                Some(ret) if ret >= 0 => Ok(LocationInfo::from_info1(info_buf.assume_init())),
+                Some(_) => Err(Error::query()?),
+                None => fail!("H5Oget_info_by_name1 not available"),
             }
-            Some(_) => Err(Error::query()?),
-            None => fail!("H5Oget_info_by_name1 not available"),
-        }
+        })
     }
 }
 
@@ -612,14 +609,7 @@ fn H5O_get_info_by_name(loc_id: hid_t, name: *const c_char, _full: bool) -> Resu
 fn H5O_open_by_token(loc_id: hid_t, token: LocationToken) -> Result<Location> {
     match token {
         LocationToken::Token(t) => Location::from_id(h5call!(H5Oopen_by_token(loc_id, t))?),
-        LocationToken::Address(addr) => {
-            let id = unsafe { H5Oopen_by_addr(loc_id, addr) };
-            if id < 0 {
-                Err(Error::query()?)
-            } else {
-                Location::from_id(id)
-            }
-        }
+        LocationToken::Address(addr) => Location::from_id(h5call!(H5Oopen_by_addr(loc_id, addr))?),
     }
 }
 
