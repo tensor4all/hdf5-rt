@@ -32,7 +32,7 @@ jobs:
       - name: Check formatting
         run: cargo fmt --all -- --check
       - name: Run clippy
-        run: cargo clippy --workspace -- -D warnings -A clippy::multiple-crate-versions
+        run: cargo clippy --workspace --all-features -- -D warnings -A clippy::multiple-crate-versions
 
   test:
     name: test (${{ matrix.os }}, HDF5 ${{ matrix.hdf5 }})
@@ -90,7 +90,28 @@ jobs:
           fi
       - name: Run tests
         shell: bash -el {0}
+        run: cargo test --workspace --features complex,f16 --verbose
+
+  test-mpio:
+    name: test (ubuntu-24.04, Open MPI parallel HDF5)
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+      - name: Install Open MPI parallel HDF5
+        run: sudo apt-get update && sudo apt-get install -y libhdf5-openmpi-dev openmpi-bin
+      - name: Set parallel HDF5 library path
+        run: echo "LD_LIBRARY_PATH=/usr/lib/x86_64-linux-gnu/hdf5/openmpi:/usr/lib/x86_64-linux-gnu" >> $GITHUB_ENV
+      - name: Run single-process MPIO and workspace tests
         run: cargo test --workspace --all-features --verbose
+      - name: Run multi-rank MPIO integration test under mpirun
+        run: |
+          BIN=$(cargo test --no-run --features mpio --test test_mpio --message-format=json | python3 -c 'import json,sys; print([m["executable"] for m in map(json.loads, sys.stdin) if m.get("reason")=="compiler-artifact" and m.get("executable")][-1])')
+          TMPDIR=$(mktemp -d)
+          HDF5_RT_MPIO_TEST_DIR="$TMPDIR" OMPI_ALLOW_RUN_AS_ROOT=1 OMPI_ALLOW_RUN_AS_ROOT_CONFIRM=1 mpirun --oversubscribe -n 2 "$BIN" --exact parallel_mpio::test_mpio_parallel_collective_and_coexistence --nocapture
+          rm -rf "$TMPDIR"
 
   package:
     name: cargo package

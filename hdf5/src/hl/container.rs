@@ -3,20 +3,247 @@ use std::fmt::{self, Debug};
 use std::io;
 use std::mem;
 use std::ops::Deref;
+use std::ptr;
 
 use ndarray::{Array, Array1, Array2, ArrayD, ArrayView, ArrayView1};
 
+use crate::hl::plist::dataset_xfer::DatasetTransfer;
 use crate::sys::h5a::{H5Aget_space, H5Aget_storage_size, H5Aget_type, H5Aread, H5Awrite};
 use crate::sys::h5d::{H5Dget_space, H5Dget_storage_size, H5Dget_type, H5Dread, H5Dwrite};
 use crate::sys::h5p::H5Pcreate;
+use crate::sys::h5s::{
+    H5S_sel_type, H5Sget_regular_hyperslab, H5Sget_select_type, H5Sget_simple_extent_dims,
+    H5Sget_simple_extent_ndims, H5Sis_regular_hyperslab, H5Sselect_none,
+};
+use crate::sys::h5t::{
+    H5T_class_t, H5Tdetect_class, H5Tget_class, H5Tget_member_type, H5Tget_nmembers, H5Tget_size,
+    H5Tget_super, H5Tis_variable_str,
+};
 
 use crate::internal_prelude::*;
+
+/// Classification of how a dataset slice transfer should proceed with respect to empty
+/// selections and collective MPI-I/O participation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SelectionTransferPlan {
+    /// The global dataset extent has 0 elements (`H5S_NULL` or a zero-sized dimension):
+    /// all ranks agree the dataset is empty and skip the payload transfer consistently.
+    SkipGlobalEmpty,
+    /// The global dataset extent is non-empty, but this rank selected 0 elements:
+    /// select `H5S_SEL_NONE` on both file and memory dataspaces and still invoke
+    /// `H5Dread` / `H5Dwrite` so collective MPI-I/O transfers do not deadlock.
+    ParticipateEmpty,
+    /// Non-empty selection (`npoints > 0`) on a scalar (0-d) dataset.
+    TransferScalar,
+    /// Non-empty selection (`npoints > 0`) on a non-scalar simple dataset.
+    TransferSimple { npoints: usize },
+}
+
+/// Pure classifier implementing the collective empty-selection contract.
+pub(crate) fn classify_selection_transfer(
+    global_extent_npoints: usize,
+    selected_npoints: usize,
+    is_scalar: bool,
+) -> SelectionTransferPlan {
+    if global_extent_npoints == 0 {
+        SelectionTransferPlan::SkipGlobalEmpty
+    } else if selected_npoints == 0 {
+        SelectionTransferPlan::ParticipateEmpty
+    } else if is_scalar {
+        SelectionTransferPlan::TransferScalar
+    } else {
+        SelectionTransferPlan::TransferSimple { npoints: selected_npoints }
+    }
+}
+
+/// Creates a valid memory dataspace with `H5S_SEL_NONE` selected (0 points) for
+/// participating in collective transfers on a rank with an empty selection.
+fn make_empty_memory_space() -> Result<Dataspace> {
+    let mspace = Dataspace::try_new([0])?;
+    h5try!(H5Sselect_none(mspace.id()));
+    Ok(mspace)
+}
+
+/// Validates that `dtype` is a fixed-size, pointer-free datatype suitable for raw byte-slice
+/// transfers, returning its element size in bytes.
+fn ensure_fixed_size_pointer_free_dtype(dtype: &Datatype) -> Result<usize> {
+    fn check_recursive(dt: &Datatype) -> Result<()> {
+        let id = dt.id();
+        let has_vlen = h5call!(H5Tdetect_class(id, H5T_class_t::H5T_VLEN))?;
+        ensure!(
+            has_vlen == 0,
+            "variable-length datatypes cannot be transferred via raw byte slices"
+        );
+        match h5lock!(H5Tget_class(id)) {
+            H5T_class_t::H5T_INTEGER
+            | H5T_class_t::H5T_FLOAT
+            | H5T_class_t::H5T_BITFIELD
+            | H5T_class_t::H5T_OPAQUE
+            | H5T_class_t::H5T_TIME
+            | H5T_class_t::H5T_COMPLEX => Ok(()),
+            H5T_class_t::H5T_STRING => {
+                let is_vlen = h5call!(H5Tis_variable_str(id))?;
+                ensure!(
+                    is_vlen == 0,
+                    "variable-length string datatypes cannot be transferred via raw byte slices"
+                );
+                Ok(())
+            }
+            H5T_class_t::H5T_ENUM | H5T_class_t::H5T_ARRAY => {
+                let base = Datatype::from_id(h5try!(H5Tget_super(id)))?;
+                check_recursive(&base)
+            }
+            H5T_class_t::H5T_COMPOUND => {
+                let nmembers = h5call!(H5Tget_nmembers(id))? as c_uint;
+                for i in 0..nmembers {
+                    let member = Datatype::from_id(h5try!(H5Tget_member_type(id, i)))?;
+                    check_recursive(&member)?;
+                }
+                Ok(())
+            }
+            H5T_class_t::H5T_VLEN => {
+                fail!("variable-length datatypes cannot be transferred via raw byte slices")
+            }
+            H5T_class_t::H5T_REFERENCE => {
+                fail!("reference datatypes cannot be transferred via raw byte slices")
+            }
+            other => fail!("unsupported datatype class for raw byte transfer: {:?}", other),
+        }
+    }
+
+    check_recursive(dtype)?;
+    let size = h5lock!(H5Tget_size(dtype.id())) as usize;
+    ensure!(size > 0, "memory datatype has zero size");
+    Ok(size)
+}
+
+/// Pure check that a regular hyperslab is a dense, contiguous 0-offset prefix of `dims`.
+pub(crate) fn is_dense_zero_offset_hyperslab(
+    dims: &[hsize_t],
+    start: &[hsize_t],
+    stride: &[hsize_t],
+    count: &[hsize_t],
+    block: &[hsize_t],
+) -> bool {
+    if dims.len() != start.len()
+        || dims.len() != stride.len()
+        || dims.len() != count.len()
+        || dims.len() != block.len()
+    {
+        return false;
+    }
+    if dims.is_empty() {
+        return true;
+    }
+    for (i, &dim) in dims.iter().enumerate() {
+        if start[i] != 0 {
+            return false;
+        }
+        let Some(span) = count[i].checked_mul(block[i]) else {
+            return false;
+        };
+        if count[i] > 1 && stride[i] != block[i] {
+            return false;
+        }
+        if i > 0 && span != dim {
+            return false;
+        }
+        if span > dim {
+            return false;
+        }
+    }
+    true
+}
+
+/// Ensures `mspace` selects `expected_npoints` densely starting at byte offset 0 so that
+/// `buf[..expected_npoints * dtype_size]` bounds all bytes accessed by HDF5.
+fn ensure_dense_zero_offset_memory_space(
+    mspace: &Dataspace,
+    expected_npoints: usize,
+) -> Result<()> {
+    if expected_npoints == 0 {
+        let sel_type = h5lock!(H5Sget_select_type(mspace.id()));
+        ensure!(
+            sel_type == H5S_sel_type::H5S_SEL_NONE || mspace.is_null(),
+            "empty byte transfer requires H5S_SEL_NONE memory selection, got {:?}",
+            sel_type
+        );
+        return Ok(());
+    }
+
+    let sel_type = h5lock!(H5Sget_select_type(mspace.id()));
+    match sel_type {
+        H5S_sel_type::H5S_SEL_ALL => {
+            let extent = mspace.checked_extent_size()?;
+            ensure!(
+                extent == expected_npoints,
+                "memory dataspace extent ({}) != selected element count ({})",
+                extent,
+                expected_npoints
+            );
+            Ok(())
+        }
+        H5S_sel_type::H5S_SEL_HYPERSLABS => {
+            let is_reg = h5call!(H5Sis_regular_hyperslab(mspace.id()))?;
+            ensure!(
+                is_reg > 0,
+                "non-regular hyperslab memory selections are not supported in safe raw byte transfers"
+            );
+            let ndim = h5call!(H5Sget_simple_extent_ndims(mspace.id()))? as usize;
+            let mut dims = vec![0; ndim];
+            h5try!(H5Sget_simple_extent_dims(mspace.id(), dims.as_mut_ptr(), ptr::null_mut()));
+            let mut start = vec![0; ndim];
+            let mut stride = vec![0; ndim];
+            let mut count = vec![0; ndim];
+            let mut block = vec![0; ndim];
+            h5try!(H5Sget_regular_hyperslab(
+                mspace.id(),
+                start.as_mut_ptr(),
+                stride.as_mut_ptr(),
+                count.as_mut_ptr(),
+                block.as_mut_ptr(),
+            ));
+            ensure!(
+                is_dense_zero_offset_hyperslab(&dims, &start, &stride, &count, &block),
+                "non-dense or non-zero-offset memory selections are not supported in safe raw byte transfers"
+            );
+            Ok(())
+        }
+        _ => fail!(
+            "only dense 0-offset memory selections (H5S_SEL_ALL, dense 0-offset regular hyperslab, or H5S_SEL_NONE) are supported in safe raw byte transfers, got {:?}",
+            sel_type
+        ),
+    }
+}
+
+/// Checks `npoints * dtype_size <= buf_len` with overflow protection.
+pub(crate) fn check_byte_buffer_len(
+    npoints: usize,
+    dtype_size: usize,
+    buf_len: usize,
+) -> Result<usize> {
+    let required = npoints.checked_mul(dtype_size).ok_or_else(|| {
+        Error::Internal(format!(
+            "byte length overflow for {npoints} elements of {dtype_size} bytes"
+        ))
+    })?;
+    ensure!(
+        buf_len >= required,
+        "Buffer byte length ({}) < required byte length ({} = {} * {})",
+        buf_len,
+        required,
+        npoints,
+        dtype_size
+    );
+    Ok(required)
+}
 
 /// A type for reading data from a [`Container`].
 #[derive(Debug)]
 pub struct Reader<'a> {
     obj: &'a Container,
     conv: Conversion,
+    dxpl: Option<DatasetTransfer>,
 }
 
 impl<'a> Reader<'a> {
@@ -24,7 +251,7 @@ impl<'a> Reader<'a> {
     ///
     /// Any conversions (including hard/soft) are allowed by default.
     pub fn new(obj: &'a Container) -> Self {
-        Self { obj, conv: Conversion::Soft }
+        Self { obj, conv: Conversion::Soft, dxpl: None }
     }
 
     /// Set maximum allowed conversion level.
@@ -39,6 +266,29 @@ impl<'a> Reader<'a> {
         self
     }
 
+    /// Sets the dataset transfer property list (DXPL) for dataset reads.
+    ///
+    /// The caller-supplied `dxpl` is **never mutated**: before each `H5Dread`, `hdf5-rt`
+    /// deep-copies the property list via `H5Pcopy` and installs the libc variable-length
+    /// allocator on the copy, leaving `dxpl` unmodified and preserving all MPIO transfer
+    /// settings.
+    pub fn dxpl(mut self, dxpl: &DatasetTransfer) -> Self {
+        self.dxpl = Some(dxpl.clone());
+        self
+    }
+
+    /// Builds the internal DXPL used for `H5Dread`, deep-copying any caller-supplied DXPL
+    /// before installing the libc vlen allocator so caller plists are never mutated.
+    fn prepare_read_dxpl(&self) -> Result<PropertyList> {
+        let xfer = match self.dxpl {
+            Some(ref user_dxpl) => user_dxpl.deref().copy()?,
+            None => PropertyList::from_id(h5call!(H5Pcreate(*crate::globals::H5P_DATASET_XFER))?)?,
+        };
+        // Always use libc allocator for vlen data (HDF5 allocator not available in runtime-loading mode)
+        crate::hl::plist::set_vlen_manager_libc(xfer.id())?;
+        Ok(xfer)
+    }
+
     fn read_into_buf<T: H5Type>(
         &self,
         buf: *mut T,
@@ -51,14 +301,15 @@ impl<'a> Reader<'a> {
         let (obj_id, tp_id) = (self.obj.id(), mem_dtype.id());
 
         if self.obj.is_attr() {
+            ensure!(
+                self.dxpl.is_none(),
+                "Dataset transfer property list (DXPL) cannot be used on attributes"
+            );
             h5try!(H5Aread(obj_id, tp_id, buf.cast()));
         } else {
             let fspace_id = fspace.map_or(H5S_ALL, |f| f.id());
             let mspace_id = mspace.map_or(H5S_ALL, |m| m.id());
-            let xfer =
-                PropertyList::from_id(h5call!(H5Pcreate(*crate::globals::H5P_DATASET_XFER))?)?;
-            // Always use libc allocator for vlen data (HDF5 allocator not available in runtime-loading mode)
-            crate::hl::plist::set_vlen_manager_libc(xfer.id())?;
+            let xfer = self.prepare_read_dxpl()?;
             h5try!(H5Dread(obj_id, tp_id, mspace_id, fspace_id, xfer.id(), buf.cast()));
         }
         Ok(())
@@ -84,41 +335,59 @@ impl<'a> Reader<'a> {
         let out_shape = selection.out_shape(obj_space.shape())?;
         let out_size: Ix = out_shape.iter().product();
         let fspace = obj_space.select(selection)?;
+        let fsize = fspace.selection_size()?;
 
         if let Some(ndim) = D::NDIM {
             let out_ndim = out_shape.len();
             ensure!(ndim == out_ndim, "Selection ndim ({}) != array ndim ({})", out_ndim, ndim);
-        } else {
-            let fsize = fspace.selection_size();
-            ensure!(
-                out_size == fsize,
-                "Selected size mismatch: {} != {} (shouldn't happen)",
-                out_size,
-                fsize
-            );
         }
+        ensure!(
+            out_size == fsize,
+            "Selected size mismatch: {} != {} (shouldn't happen)",
+            out_size,
+            fsize
+        );
 
-        if out_size == 0 {
-            Ok(unsafe { Array::from_shape_vec_unchecked(out_shape, vec![]).into_dimensionality()? })
-        } else if obj_space.ndim() == 0 {
-            self.read()
-        } else {
-            let mspace = Dataspace::try_new(&out_shape)?;
-            let mut buf = Vec::with_capacity(out_size);
-            self.read_into_buf(buf.as_mut_ptr(), Some(&fspace), Some(&mspace))?;
-            unsafe {
-                buf.set_len(out_size);
-            };
-            let arr = ArrayD::from_shape_vec(out_shape, buf)?;
-            Ok(arr.into_dimensionality()?)
+        let global_extent = obj_space.checked_extent_size()?;
+        match classify_selection_transfer(global_extent, fsize, obj_space.is_scalar()) {
+            SelectionTransferPlan::SkipGlobalEmpty => {
+                Ok(ArrayD::from_shape_vec(out_shape, vec![])?.into_dimensionality()?)
+            }
+            SelectionTransferPlan::ParticipateEmpty => {
+                let fspace_none = fspace.select_none()?;
+                let mspace_none = make_empty_memory_space()?;
+                let mut empty: Vec<T> = Vec::new();
+                self.read_into_buf(empty.as_mut_ptr(), Some(&fspace_none), Some(&mspace_none))?;
+                Ok(ArrayD::from_shape_vec(out_shape, vec![])?.into_dimensionality()?)
+            }
+            SelectionTransferPlan::TransferScalar => self.read(),
+            SelectionTransferPlan::TransferSimple { npoints } => {
+                let mspace = Dataspace::try_new(&out_shape)?;
+                let mut buf = Vec::with_capacity(npoints);
+                self.read_into_buf(buf.as_mut_ptr(), Some(&fspace), Some(&mspace))?;
+                unsafe {
+                    buf.set_len(npoints);
+                };
+                let arr = ArrayD::from_shape_vec(out_shape, buf)?;
+                Ok(arr.into_dimensionality()?)
+            }
         }
     }
 
     /// Reads the elements selected by `selection`, in C order, into `buf`.
     ///
-    /// `buf.len()` must equal the number of selected elements, otherwise an error is returned
-    /// before any HDF5 call. An empty selection returns `Ok(0)` without an HDF5 call. Returns
-    /// the number of elements read. Cannot be used on attributes.
+    /// `buf.len()` must equal the number of selected elements (determined via checked
+    /// `H5Sget_select_npoints`), otherwise an error is returned before `H5Dread`.
+    ///
+    /// # Collective MPI-I/O Empty-Selection Contract
+    ///
+    /// - When this rank selects `0` elements on a non-empty global dataset, `H5S_SEL_NONE`
+    ///   is selected on both file and memory dataspaces and `H5Dread` is **still invoked**
+    ///   so collective transfers do not deadlock.
+    /// - When the global dataset extent is `0`, payload transfer is skipped consistently
+    ///   across all ranks.
+    ///
+    /// Returns the number of elements read. Cannot be used on attributes.
     pub fn read_slice_into_raw<T, S>(&self, selection: S, buf: &mut [T]) -> Result<usize>
     where
         T: H5Type,
@@ -129,25 +398,106 @@ impl<'a> Reader<'a> {
 
         let selection = selection.try_into()?;
         let obj_space = self.obj.space()?;
-        let out_shape = selection.out_shape(obj_space.shape())?;
-        let out_size: Ix = out_shape.iter().product();
         let fspace = obj_space.select(selection)?;
+        let selected = fspace.selection_size()?;
         ensure!(
-            buf.len() == out_size,
+            buf.len() == selected,
             "Buffer length ({}) != selection size ({})",
             buf.len(),
-            out_size
+            selected
         );
 
-        if out_size == 0 {
-            Ok(0)
-        } else if obj_space.ndim() == 0 {
-            self.read_into_buf(buf.as_mut_ptr(), None, None)?;
-            Ok(out_size)
-        } else {
-            let mspace = Dataspace::try_new([out_size])?;
-            self.read_into_buf(buf.as_mut_ptr(), Some(&fspace), Some(&mspace))?;
-            Ok(out_size)
+        let global_extent = obj_space.checked_extent_size()?;
+        match classify_selection_transfer(global_extent, selected, obj_space.is_scalar()) {
+            SelectionTransferPlan::SkipGlobalEmpty => Ok(0),
+            SelectionTransferPlan::ParticipateEmpty => {
+                let fspace_none = fspace.select_none()?;
+                let mspace_none = make_empty_memory_space()?;
+                self.read_into_buf(buf.as_mut_ptr(), Some(&fspace_none), Some(&mspace_none))?;
+                Ok(0)
+            }
+            SelectionTransferPlan::TransferScalar => {
+                self.read_into_buf(buf.as_mut_ptr(), None, None)?;
+                Ok(selected)
+            }
+            SelectionTransferPlan::TransferSimple { npoints } => {
+                let mspace = Dataspace::try_new([npoints])?;
+                self.read_into_buf(buf.as_mut_ptr(), Some(&fspace), Some(&mspace))?;
+                Ok(npoints)
+            }
+        }
+    }
+
+    /// Reads raw bytes from a dataset using an explicit fixed-size, pointer-free memory
+    /// [`Datatype`] and explicit memory/file [`Dataspace`] selections.
+    ///
+    /// Validates that:
+    /// 1. `mem_dtype` is fixed-size and pointer-free (rejecting `H5T_VLEN`, variable-length
+    ///    strings, and references).
+    /// 2. `file_space` and `mem_space` select the same element count `npoints` via checked
+    ///    `H5Sget_select_npoints`.
+    /// 3. `mem_space` is a dense 0-offset selection (`H5S_SEL_ALL`, dense 0-offset regular
+    ///    hyperslab, or `H5S_SEL_NONE` when `npoints == 0`).
+    /// 4. `npoints.checked_mul(dtype_size) <= buf.len()` (allowing `buf.is_empty()` when
+    ///    `npoints == 0`).
+    ///
+    /// Follows the same collective empty-selection contract as
+    /// [`read_slice_into_raw`](Self::read_slice_into_raw). Returns the number of bytes read.
+    pub fn read_bytes_into(
+        &self,
+        mem_dtype: &Datatype,
+        mem_space: &Dataspace,
+        file_space: &Dataspace,
+        buf: &mut [u8],
+    ) -> Result<usize> {
+        ensure!(!self.obj.is_attr(), "Raw byte transfers cannot be used on attribute datasets");
+
+        let dtype_size = ensure_fixed_size_pointer_free_dtype(mem_dtype)?;
+        let file_npoints = file_space.selection_size()?;
+        let mem_npoints = mem_space.selection_size()?;
+        ensure!(
+            file_npoints == mem_npoints,
+            "File selection size ({}) != memory selection size ({})",
+            file_npoints,
+            mem_npoints
+        );
+        ensure_dense_zero_offset_memory_space(mem_space, mem_npoints)?;
+        let required_bytes = check_byte_buffer_len(mem_npoints, dtype_size, buf.len())?;
+
+        let file_dtype = self.obj.dtype()?;
+        file_dtype.ensure_convertible(mem_dtype, self.conv)?;
+
+        let obj_space = self.obj.space()?;
+        let global_extent = obj_space.checked_extent_size()?;
+        match classify_selection_transfer(global_extent, file_npoints, obj_space.is_scalar()) {
+            SelectionTransferPlan::SkipGlobalEmpty => Ok(0),
+            SelectionTransferPlan::ParticipateEmpty => {
+                let fspace_none = file_space.select_none()?;
+                let mspace_none = mem_space.select_none()?;
+                let xfer = self.prepare_read_dxpl()?;
+                h5try!(H5Dread(
+                    self.obj.id(),
+                    mem_dtype.id(),
+                    mspace_none.id(),
+                    fspace_none.id(),
+                    xfer.id(),
+                    buf.as_mut_ptr().cast()
+                ));
+                Ok(0)
+            }
+            SelectionTransferPlan::TransferScalar
+            | SelectionTransferPlan::TransferSimple { .. } => {
+                let xfer = self.prepare_read_dxpl()?;
+                h5try!(H5Dread(
+                    self.obj.id(),
+                    mem_dtype.id(),
+                    mem_space.id(),
+                    file_space.id(),
+                    xfer.id(),
+                    buf.as_mut_ptr().cast()
+                ));
+                Ok(required_bytes)
+            }
         }
     }
 
@@ -248,6 +598,7 @@ impl<'a> Reader<'a> {
 pub struct Writer<'a> {
     obj: &'a Container,
     conv: Conversion,
+    dxpl: Option<DatasetTransfer>,
 }
 
 impl<'a> Writer<'a> {
@@ -255,7 +606,7 @@ impl<'a> Writer<'a> {
     ///
     /// Any conversions (including hard/soft) are allowed by default.
     pub fn new(obj: &'a Container) -> Self {
-        Self { obj, conv: Conversion::Soft }
+        Self { obj, conv: Conversion::Soft, dxpl: None }
     }
 
     /// Set maximum allowed conversion level.
@@ -270,6 +621,24 @@ impl<'a> Writer<'a> {
         self
     }
 
+    /// Sets the dataset transfer property list (DXPL) for dataset writes.
+    ///
+    /// The caller-supplied `dxpl` is **never mutated**: before each `H5Dwrite`, `hdf5-rt`
+    /// deep-copies the property list via `H5Pcopy` so HDF5's internal transfer-status
+    /// updates (e.g. selection-IO mode tracking in HDF5 1.14+) do not modify the caller's
+    /// property list.
+    pub fn dxpl(mut self, dxpl: &DatasetTransfer) -> Self {
+        self.dxpl = Some(dxpl.clone());
+        self
+    }
+
+    fn prepare_write_dxpl(&self) -> Result<Option<PropertyList>> {
+        match self.dxpl {
+            Some(ref user_dxpl) => Ok(Some(user_dxpl.deref().copy()?)),
+            None => Ok(None),
+        }
+    }
+
     fn write_from_buf<T: H5Type>(
         &self,
         buf: *const T,
@@ -282,11 +651,17 @@ impl<'a> Writer<'a> {
         let (obj_id, tp_id) = (self.obj.id(), mem_dtype.id());
 
         if self.obj.is_attr() {
+            ensure!(
+                self.dxpl.is_none(),
+                "Dataset transfer property list (DXPL) cannot be used on attributes"
+            );
             h5try!(H5Awrite(obj_id, tp_id, buf.cast()));
         } else {
             let fspace_id = fspace.map_or(H5S_ALL, |f| f.id());
             let mspace_id = mspace.map_or(H5S_ALL, |m| m.id());
-            h5try!(H5Dwrite(obj_id, tp_id, mspace_id, fspace_id, H5P_DEFAULT, buf.cast()));
+            let xfer = self.prepare_write_dxpl()?;
+            let xfer_id = xfer.as_ref().map_or(H5P_DEFAULT, |p| p.id());
+            h5try!(H5Dwrite(obj_id, tp_id, mspace_id, fspace_id, xfer_id, buf.cast()));
         }
         Ok(())
     }
@@ -312,19 +687,13 @@ impl<'a> Writer<'a> {
         let out_shape = selection.out_shape(obj_space.shape())?;
         let out_size: Ix = out_shape.iter().product();
         let fspace = obj_space.select(selection)?;
+        let fsize = fspace.selection_size()?;
         let view = arr.into();
 
         if let Some(ndim) = D::NDIM {
             let out_ndim = out_shape.len();
             ensure!(ndim == out_ndim, "Selection ndim ({}) != array ndim ({})", out_ndim, ndim);
         } else {
-            let fsize = fspace.selection_size();
-            ensure!(
-                out_size == fsize,
-                "Selected size mismatch: {} != {} (shouldn't happen)",
-                out_size,
-                fsize
-            );
             ensure!(
                 view.shape() == out_shape.as_slice(),
                 "Shape mismatch: memory ({:?}) != destination ({:?})",
@@ -332,28 +701,49 @@ impl<'a> Writer<'a> {
                 out_shape
             );
         }
+        ensure!(
+            out_size == fsize,
+            "Selected size mismatch: {} != {} (shouldn't happen)",
+            out_size,
+            fsize
+        );
 
-        if out_size == 0 {
-            Ok(())
-        } else if obj_space.ndim() == 0 {
-            self.write(view)
-        } else {
-            let mspace = Dataspace::try_new(view.shape())?;
-            // TODO: support strided arrays (C-ordering we have to require regardless)
-            ensure!(
-                view.is_standard_layout(),
-                "Input array is not in standard layout or non-contiguous"
-            );
+        let global_extent = obj_space.checked_extent_size()?;
+        match classify_selection_transfer(global_extent, fsize, obj_space.is_scalar()) {
+            SelectionTransferPlan::SkipGlobalEmpty => Ok(()),
+            SelectionTransferPlan::ParticipateEmpty => {
+                let fspace_none = fspace.select_none()?;
+                let mspace_none = make_empty_memory_space()?;
+                self.write_from_buf(view.as_ptr(), Some(&fspace_none), Some(&mspace_none))
+            }
+            SelectionTransferPlan::TransferScalar => self.write(view),
+            SelectionTransferPlan::TransferSimple { .. } => {
+                let mspace = Dataspace::try_new(view.shape())?;
+                // TODO: support strided arrays (C-ordering we have to require regardless)
+                ensure!(
+                    view.is_standard_layout(),
+                    "Input array is not in standard layout or non-contiguous"
+                );
 
-            self.write_from_buf(view.as_ptr(), Some(&fspace), Some(&mspace))
+                self.write_from_buf(view.as_ptr(), Some(&fspace), Some(&mspace))
+            }
         }
     }
 
     /// Writes `data`, in C order, to the elements selected by `selection`.
     ///
-    /// `data.len()` must equal the number of selected elements, otherwise an error is returned
-    /// before any HDF5 call. An empty selection returns without an HDF5 call. Cannot be used
-    /// on attributes.
+    /// `data.len()` must equal the number of selected elements (determined via checked
+    /// `H5Sget_select_npoints`), otherwise an error is returned before `H5Dwrite`.
+    ///
+    /// # Collective MPI-I/O Empty-Selection Contract
+    ///
+    /// - When this rank selects `0` elements on a non-empty global dataset, `H5S_SEL_NONE`
+    ///   is selected on both file and memory dataspaces and `H5Dwrite` is **still invoked**
+    ///   so collective transfers do not deadlock.
+    /// - When the global dataset extent is `0`, payload transfer is skipped consistently
+    ///   across all ranks.
+    ///
+    /// Cannot be used on attributes.
     pub fn write_slice_raw<T, S>(&self, data: &[T], selection: S) -> Result<()>
     where
         T: H5Type,
@@ -364,23 +754,94 @@ impl<'a> Writer<'a> {
 
         let selection = selection.try_into()?;
         let obj_space = self.obj.space()?;
-        let out_shape = selection.out_shape(obj_space.shape())?;
-        let out_size: Ix = out_shape.iter().product();
         let fspace = obj_space.select(selection)?;
+        let selected = fspace.selection_size()?;
         ensure!(
-            data.len() == out_size,
+            data.len() == selected,
             "Data length ({}) != selection size ({})",
             data.len(),
-            out_size
+            selected
         );
 
-        if out_size == 0 {
-            Ok(())
-        } else if obj_space.ndim() == 0 {
-            self.write_from_buf(data.as_ptr(), None, None)
-        } else {
-            let mspace = Dataspace::try_new([out_size])?;
-            self.write_from_buf(data.as_ptr(), Some(&fspace), Some(&mspace))
+        let global_extent = obj_space.checked_extent_size()?;
+        match classify_selection_transfer(global_extent, selected, obj_space.is_scalar()) {
+            SelectionTransferPlan::SkipGlobalEmpty => Ok(()),
+            SelectionTransferPlan::ParticipateEmpty => {
+                let fspace_none = fspace.select_none()?;
+                let mspace_none = make_empty_memory_space()?;
+                self.write_from_buf(data.as_ptr(), Some(&fspace_none), Some(&mspace_none))
+            }
+            SelectionTransferPlan::TransferScalar => self.write_from_buf(data.as_ptr(), None, None),
+            SelectionTransferPlan::TransferSimple { npoints } => {
+                let mspace = Dataspace::try_new([npoints])?;
+                self.write_from_buf(data.as_ptr(), Some(&fspace), Some(&mspace))
+            }
+        }
+    }
+
+    /// Writes raw bytes to a dataset using an explicit fixed-size, pointer-free memory
+    /// [`Datatype`] and explicit memory/file [`Dataspace`] selections.
+    ///
+    /// Enforces the same memory-datatype, checked `H5Sget_select_npoints`, dense 0-offset
+    /// memory selection, byte-length bounds, and collective empty-selection contracts as
+    /// [`Reader::read_bytes_into`].
+    pub fn write_bytes(
+        &self,
+        mem_dtype: &Datatype,
+        mem_space: &Dataspace,
+        file_space: &Dataspace,
+        buf: &[u8],
+    ) -> Result<()> {
+        ensure!(!self.obj.is_attr(), "Raw byte transfers cannot be used on attribute datasets");
+
+        let dtype_size = ensure_fixed_size_pointer_free_dtype(mem_dtype)?;
+        let file_npoints = file_space.selection_size()?;
+        let mem_npoints = mem_space.selection_size()?;
+        ensure!(
+            file_npoints == mem_npoints,
+            "File selection size ({}) != memory selection size ({})",
+            file_npoints,
+            mem_npoints
+        );
+        ensure_dense_zero_offset_memory_space(mem_space, mem_npoints)?;
+        let _ = check_byte_buffer_len(mem_npoints, dtype_size, buf.len())?;
+
+        let file_dtype = self.obj.dtype()?;
+        mem_dtype.ensure_convertible(&file_dtype, self.conv)?;
+
+        let obj_space = self.obj.space()?;
+        let global_extent = obj_space.checked_extent_size()?;
+        match classify_selection_transfer(global_extent, file_npoints, obj_space.is_scalar()) {
+            SelectionTransferPlan::SkipGlobalEmpty => Ok(()),
+            SelectionTransferPlan::ParticipateEmpty => {
+                let fspace_none = file_space.select_none()?;
+                let mspace_none = mem_space.select_none()?;
+                let xfer = self.prepare_write_dxpl()?;
+                let xfer_id = xfer.as_ref().map_or(H5P_DEFAULT, |p| p.id());
+                h5try!(H5Dwrite(
+                    self.obj.id(),
+                    mem_dtype.id(),
+                    mspace_none.id(),
+                    fspace_none.id(),
+                    xfer_id,
+                    buf.as_ptr().cast()
+                ));
+                Ok(())
+            }
+            SelectionTransferPlan::TransferScalar
+            | SelectionTransferPlan::TransferSimple { .. } => {
+                let xfer = self.prepare_write_dxpl()?;
+                let xfer_id = xfer.as_ref().map_or(H5P_DEFAULT, |p| p.id());
+                h5try!(H5Dwrite(
+                    self.obj.id(),
+                    mem_dtype.id(),
+                    mem_space.id(),
+                    file_space.id(),
+                    xfer_id,
+                    buf.as_ptr().cast()
+                ));
+                Ok(())
+            }
         }
     }
 

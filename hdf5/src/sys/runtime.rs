@@ -8,7 +8,8 @@
 #![allow(non_snake_case)]
 
 use libloading::{Library, Symbol};
-use parking_lot::ReentrantMutex;
+use parking_lot::{Mutex, ReentrantMutex};
+use std::fmt;
 use std::sync::OnceLock;
 
 // =============================================================================
@@ -452,6 +453,20 @@ pub enum H5F_mem_t {
 }
 
 pub const H5FD_MEM_NTYPES: usize = 7;
+
+/// MPI-I/O dataset transfer mode (`H5FD_mpio_xfer_t`).
+#[repr(C)]
+#[derive(Debug, Default, Copy, Clone, PartialEq, Eq)]
+pub enum H5FD_mpio_xfer_t {
+    /// Independent dataset transfer (`H5FD_MPIO_INDEPENDENT`).
+    #[default]
+    H5FD_MPIO_INDEPENDENT = 0,
+    /// Collective dataset transfer (`H5FD_MPIO_COLLECTIVE`).
+    H5FD_MPIO_COLLECTIVE = 1,
+}
+
+pub const H5FD_MPIO_INDEPENDENT: H5FD_mpio_xfer_t = H5FD_mpio_xfer_t::H5FD_MPIO_INDEPENDENT;
+pub const H5FD_MPIO_COLLECTIVE: H5FD_mpio_xfer_t = H5FD_mpio_xfer_t::H5FD_MPIO_COLLECTIVE;
 
 // H5FD log flags
 pub const H5FD_LOG_LOC_READ: u64 = 0x0001;
@@ -901,19 +916,635 @@ pub struct Version {
 pub const HDF5_VERSION: Version = Version { major: 1, minor: 14, micro: 0 };
 
 // =============================================================================
-// Library management
+// MPI handle ABI and runtime capability types
 // =============================================================================
 
-static LIBRARY: OnceLock<&'static Library> = OnceLock::new();
-static LIBRARY_PATH: OnceLock<String> = OnceLock::new();
-static HDF5_RUNTIME_VERSION: OnceLock<Version> = OnceLock::new();
+/// C ABI representation of `MPI_Comm` and `MPI_Info` handles.
+///
+/// Parallel `libhdf5` is compiled against a specific MPI implementation's headers:
+/// - Open MPI defines `MPI_Comm` and `MPI_Info` as opaque pointers (`*mut c_void`).
+/// - MPICH and ABI-compatible derivatives (Intel MPI, MVAPICH, Cray MPICH) define them as `c_int`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MpiHandleAbi {
+    /// Pointer-sized MPI handles (`*mut c_void`), as used by Open MPI.
+    Pointer,
+    /// `c_int`-sized MPI handles, as used by MPICH and derivatives.
+    Int,
+}
+
+/// MPI implementation family used to match the runtime-loaded parallel `libhdf5`
+/// with the in-process `libmpi` instance and C handle ABI.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MpiFamily {
+    /// Open MPI (pointer handle ABI; Debian/Ubuntu `libhdf5_openmpi.so`).
+    OpenMpi,
+    /// MPICH and ABI-compatible derivatives (`c_int` handle ABI; Debian/Ubuntu `libhdf5_mpich.so`).
+    Mpich,
+}
+
+impl MpiFamily {
+    /// Returns the C handle ABI used by this MPI family.
+    pub const fn handle_abi(self) -> MpiHandleAbi {
+        match self {
+            Self::OpenMpi => MpiHandleAbi::Pointer,
+            Self::Mpich => MpiHandleAbi::Int,
+        }
+    }
+}
+
+impl fmt::Display for MpiFamily {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::OpenMpi => f.write_str("Open MPI"),
+            Self::Mpich => f.write_str("MPICH"),
+        }
+    }
+}
+
+/// A borrowed raw `MPI_Comm` handle carrying its C ABI representation.
+///
+/// `hdf5-rt` never duplicates, frees, or calls MPI on this value during `Clone`,
+/// `Debug`, or `Drop`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum RawMpiComm {
+    /// Pointer-sized `MPI_Comm` (e.g. Open MPI `*mut ompi_communicator_t`).
+    Pointer(*mut c_void),
+    /// `c_int`-sized `MPI_Comm` (e.g. MPICH `int`).
+    Int(c_int),
+}
+
+impl RawMpiComm {
+    /// Returns the C handle ABI of this communicator handle.
+    pub const fn abi(self) -> MpiHandleAbi {
+        match self {
+            Self::Pointer(_) => MpiHandleAbi::Pointer,
+            Self::Int(_) => MpiHandleAbi::Int,
+        }
+    }
+}
+
+impl fmt::Debug for RawMpiComm {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Pointer(p) => f.debug_tuple("RawMpiComm::Pointer").field(p).finish(),
+            Self::Int(v) => f.debug_tuple("RawMpiComm::Int").field(v).finish(),
+        }
+    }
+}
+
+impl<T> From<*mut T> for RawMpiComm {
+    fn from(ptr: *mut T) -> Self {
+        Self::Pointer(ptr.cast())
+    }
+}
+
+impl From<c_int> for RawMpiComm {
+    fn from(val: c_int) -> Self {
+        Self::Int(val)
+    }
+}
+
+/// A borrowed raw `MPI_Info` handle carrying its C ABI representation.
+///
+/// May represent either a valid `MPI_Info` or the active MPI implementation's
+/// `MPI_INFO_NULL` (note that `MPI_INFO_NULL` is non-zero on Open MPI).
+/// `hdf5-rt` never assumes `0` means `MPI_INFO_NULL` and never duplicates or frees
+/// borrowed handles.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum RawMpiInfo {
+    /// Pointer-sized `MPI_Info` (e.g. Open MPI `*mut ompi_info_t`).
+    Pointer(*mut c_void),
+    /// `c_int`-sized `MPI_Info` (e.g. MPICH `int`).
+    Int(c_int),
+}
+
+impl RawMpiInfo {
+    /// Returns the C handle ABI of this info handle.
+    pub const fn abi(self) -> MpiHandleAbi {
+        match self {
+            Self::Pointer(_) => MpiHandleAbi::Pointer,
+            Self::Int(_) => MpiHandleAbi::Int,
+        }
+    }
+}
+
+impl fmt::Debug for RawMpiInfo {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Pointer(p) => f.debug_tuple("RawMpiInfo::Pointer").field(p).finish(),
+            Self::Int(v) => f.debug_tuple("RawMpiInfo::Int").field(v).finish(),
+        }
+    }
+}
+
+impl<T> From<*mut T> for RawMpiInfo {
+    fn from(ptr: *mut T) -> Self {
+        Self::Pointer(ptr.cast())
+    }
+}
+
+impl From<c_int> for RawMpiInfo {
+    fn from(val: c_int) -> Self {
+        Self::Int(val)
+    }
+}
+
+/// Version-dependent symbol used to resolve the MPIO virtual file driver ID.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MpioDriverIdSymbol {
+    /// HDF5 1.x: resolved via `hid_t H5FD_mpio_init(void)`.
+    H5fdMpioInit,
+    /// HDF5 2.x: resolved via global variable `hid_t H5FD_MPIO_id_g`.
+    H5fdMpioIdGlobal,
+}
+
+/// Reason why a loaded HDF5 library does not provide MPIO support.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MpioUnavailableReason {
+    /// The HDF5 major version is not supported for MPIO driver-ID resolution.
+    UnsupportedHdf5Major { version: Version },
+    /// One or more required MPIO symbols were missing from the library.
+    MissingSymbols { missing: Vec<&'static str> },
+}
+
+impl fmt::Display for MpioUnavailableReason {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::UnsupportedHdf5Major { version } => write!(
+                f,
+                "MPIO is not supported on HDF5 {}.{}.{} (unsupported major version {})",
+                version.major, version.minor, version.micro, version.major
+            ),
+            Self::MissingSymbols { missing } => {
+                write!(f, "missing required MPIO symbols: {}", missing.join(", "))
+            }
+        }
+    }
+}
+
+/// MPIO capability status of the runtime-loaded HDF5 library.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MpioCapability {
+    /// Parallel HDF5 with verified MPIO entry points and driver-ID symbol.
+    Available {
+        /// Driver-ID symbol resolution strategy selected for this HDF5 major version.
+        driver_id_symbol: MpioDriverIdSymbol,
+        /// Detected MPI implementation family, if identifiable from symbols or library path.
+        mpi_family: Option<MpiFamily>,
+    },
+    /// Serial HDF5 or a build lacking verified MPIO support.
+    Unavailable(MpioUnavailableReason),
+}
+
+impl MpioCapability {
+    /// Returns `true` if MPIO support was verified on the latched library.
+    pub const fn is_available(&self) -> bool {
+        matches!(self, Self::Available { .. })
+    }
+
+    /// Returns the detected MPI family if MPIO is available and the family was identified.
+    pub const fn mpi_family(&self) -> Option<MpiFamily> {
+        match self {
+            Self::Available { mpi_family, .. } => *mpi_family,
+            Self::Unavailable(_) => None,
+        }
+    }
+}
+
+/// Metadata and capability snapshot for the latched runtime-loaded HDF5 library.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LibraryInfo {
+    /// Library path or SONAME that was loaded.
+    pub path: String,
+    /// Runtime version reported by `H5get_libversion`.
+    pub version: Version,
+    /// Verified MPIO capability state.
+    pub mpio: MpioCapability,
+}
+
+/// Configuration for pre-latch runtime HDF5 library discovery and validation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LibraryInitOptions {
+    /// Explicit candidate library paths/SONAMEs to try in order.
+    pub candidates: Vec<String>,
+    /// Whether to search default platform candidate paths after `candidates`.
+    pub search_defaults: bool,
+    /// Require verified parallel MPIO support; never fall back to serial `libhdf5`.
+    pub require_mpio: bool,
+    /// Optional expected MPI family to enforce in-process `libmpi` compatibility.
+    pub mpi_family: Option<MpiFamily>,
+}
+
+impl Default for LibraryInitOptions {
+    fn default() -> Self {
+        Self {
+            candidates: Vec::new(),
+            search_defaults: true,
+            require_mpio: false,
+            mpi_family: None,
+        }
+    }
+}
+
+impl LibraryInitOptions {
+    /// Creates default initialization options (searches default platform paths, MPIO optional).
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Creates initialization options requiring MPIO support (never falls back to serial).
+    pub fn require_mpio() -> Self {
+        Self { require_mpio: true, ..Self::default() }
+    }
+
+    /// Sets a single explicit candidate path and disables fallback to default platform paths.
+    pub fn with_path(mut self, path: impl Into<String>) -> Self {
+        self.candidates = vec![path.into()];
+        self.search_defaults = false;
+        self
+    }
+
+    /// Sets explicit candidate paths to try before (or instead of) default platform paths.
+    pub fn with_candidates<I, S>(mut self, candidates: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.candidates = candidates.into_iter().map(Into::into).collect();
+        self
+    }
+
+    /// Controls whether default platform library paths are searched after explicit candidates.
+    pub const fn search_defaults(mut self, search_defaults: bool) -> Self {
+        self.search_defaults = search_defaults;
+        self
+    }
+
+    /// Sets whether verified MPIO support is required.
+    pub const fn with_require_mpio(mut self, require_mpio: bool) -> Self {
+        self.require_mpio = require_mpio;
+        self
+    }
+
+    /// Constrains candidate discovery to a specific MPI implementation family.
+    pub const fn with_mpi_family(mut self, family: MpiFamily) -> Self {
+        self.mpi_family = Some(family);
+        self
+    }
+}
+
+/// Reason why a single candidate library was rejected during handle-free probing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CandidateRejection {
+    /// `dlopen` / `Library::new` failed.
+    LoadFailed(String),
+    /// A core HDF5 symbol (such as `H5get_libversion` or `H5open`) was missing.
+    MissingCoreSymbol(&'static str),
+    /// `H5get_libversion` returned a negative error code.
+    VersionQueryFailed(herr_t),
+    /// HDF5 version is older than the minimum supported version (1.10.4).
+    UnsupportedHdf5Version(Version),
+    /// HDF5 major version is not supported for MPIO.
+    UnsupportedHdf5MajorForMpio(Version),
+    /// Candidate lacked one or more required MPIO symbols.
+    MissingMpioSymbols(Vec<&'static str>),
+    /// Candidate's detected MPI family conflicted with the expected/in-process MPI family.
+    MpiFamilyMismatch { expected: MpiFamily, found: MpiFamily },
+}
+
+impl fmt::Display for CandidateRejection {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::LoadFailed(err) => write!(f, "dlopen failed: {err}"),
+            Self::MissingCoreSymbol(sym) => write!(f, "missing core symbol {sym}"),
+            Self::VersionQueryFailed(code) => write!(f, "H5get_libversion failed (code {code})"),
+            Self::UnsupportedHdf5Version(v) => write!(
+                f,
+                "HDF5 {}.{}.{} is below minimum supported version 1.10.4",
+                v.major, v.minor, v.micro
+            ),
+            Self::UnsupportedHdf5MajorForMpio(v) => write!(
+                f,
+                "MPIO is not supported on HDF5 {}.{}.{} (unsupported major version {})",
+                v.major, v.minor, v.micro, v.major
+            ),
+            Self::MissingMpioSymbols(syms) => {
+                write!(f, "missing required MPIO symbols: {}", syms.join(", "))
+            }
+            Self::MpiFamilyMismatch { expected, found } => {
+                write!(f, "MPI family mismatch: expected {expected}, candidate uses {found}")
+            }
+        }
+    }
+}
+
+/// Diagnostic record for one probed candidate library path.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CandidateAttempt {
+    /// Candidate path or SONAME that was probed.
+    pub path: String,
+    /// Why this candidate was rejected.
+    pub reason: CandidateRejection,
+}
+
+/// Typed error returned by runtime library initialization and MPIO capability checks.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LibraryInitError {
+    /// The HDF5 runtime library has not been initialized yet.
+    NotInitialized,
+    /// A library without MPIO support was already latched before MPIO was required.
+    AlreadyLatchedWithoutMpio {
+        /// Path/SONAME of the already-latched library.
+        loaded_path: String,
+        /// Version of the already-latched library.
+        version: Version,
+        /// Why the latched library does not support MPIO.
+        reason: MpioUnavailableReason,
+    },
+    /// A parallel library was already latched with a conflicting MPI family.
+    AlreadyLatchedMpiFamilyMismatch {
+        /// Path/SONAME of the already-latched library.
+        loaded_path: String,
+        /// Expected MPI family requested by the caller.
+        expected: MpiFamily,
+        /// MPI family of the already-latched library.
+        found: MpiFamily,
+    },
+    /// No candidate library satisfied the MPIO requirement (never falls back to serial).
+    NoParallelLibraryFound {
+        /// Diagnostic list of all probed candidates and their rejection reasons.
+        attempts: Vec<CandidateAttempt>,
+    },
+    /// No candidate HDF5 library could be loaded and validated.
+    LoadFailed {
+        /// Diagnostic list of all probed candidates and their rejection reasons.
+        attempts: Vec<CandidateAttempt>,
+    },
+    /// The MPIO driver ID symbol returned an invalid identifier.
+    InvalidMpioDriverId(hid_t),
+    /// `RawMpiComm` and `RawMpiInfo` had mismatched C handle ABIs (`Pointer` vs `Int`).
+    MpiHandleAbiMismatch {
+        /// ABI of the communicator handle.
+        comm: MpiHandleAbi,
+        /// ABI of the info handle.
+        info: MpiHandleAbi,
+    },
+}
+
+impl fmt::Display for LibraryInitError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NotInitialized => f.write_str("HDF5 runtime library is not initialized"),
+            Self::AlreadyLatchedWithoutMpio { loaded_path, version, reason } => write!(
+                f,
+                "HDF5 library '{loaded_path}' (version {}.{}.{}) is already latched without MPIO support ({reason}); refusing to fall back to serial",
+                version.major, version.minor, version.micro
+            ),
+            Self::AlreadyLatchedMpiFamilyMismatch { loaded_path, expected, found } => write!(
+                f,
+                "HDF5 library '{loaded_path}' is already latched with {found}, which conflicts with requested {expected}"
+            ),
+            Self::NoParallelLibraryFound { attempts } => {
+                write!(f, "no compatible parallel (MPIO) HDF5 library found; tried {} candidate(s):", attempts.len())?;
+                for attempt in attempts {
+                    write!(f, "\n  - {}: {}", attempt.path, attempt.reason)?;
+                }
+                Ok(())
+            }
+            Self::LoadFailed { attempts } => {
+                write!(f, "failed to load a compatible HDF5 library; tried {} candidate(s):", attempts.len())?;
+                for attempt in attempts {
+                    write!(f, "\n  - {}: {}", attempt.path, attempt.reason)?;
+                }
+                Ok(())
+            }
+            Self::InvalidMpioDriverId(id) => {
+                write!(f, "resolved MPIO driver ID is invalid ({id})")
+            }
+            Self::MpiHandleAbiMismatch { comm, info } => write!(
+                f,
+                "MPI handle ABI mismatch: comm is {comm:?} while info is {info:?}"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for LibraryInitError {}
+
+// =============================================================================
+// Library management (atomic state publication)
+// =============================================================================
+
+struct MpioSymbols {
+    set_fapl_mpio_ptr: unsafe extern "C" fn(hid_t, *mut c_void, *mut c_void) -> herr_t,
+    set_fapl_mpio_int: unsafe extern "C" fn(hid_t, c_int, c_int) -> herr_t,
+    get_fapl_mpio_ptr: unsafe extern "C" fn(hid_t, *mut *mut c_void, *mut *mut c_void) -> herr_t,
+    get_fapl_mpio_int: unsafe extern "C" fn(hid_t, *mut c_int, *mut c_int) -> herr_t,
+    set_dxpl_mpio: unsafe extern "C" fn(hid_t, H5FD_mpio_xfer_t) -> herr_t,
+    get_dxpl_mpio: unsafe extern "C" fn(hid_t, *mut H5FD_mpio_xfer_t) -> herr_t,
+    driver_id_symbol: MpioDriverIdSymbol,
+    mpio_init_fn: Option<unsafe extern "C" fn() -> hid_t>,
+    mpio_id_global: Option<*const hid_t>,
+}
+
+struct RuntimeState {
+    library: &'static Library,
+    path: String,
+    version: Version,
+    mpio: MpioCapability,
+    mpio_symbols: Option<MpioSymbols>,
+}
+
+// SAFETY: All function pointers and `mpio_id_global` point into `library`, which is
+// permanently leaked (`&'static Library`) for the lifetime of the process.
+unsafe impl Send for RuntimeState {}
+unsafe impl Sync for RuntimeState {}
+
+impl RuntimeState {
+    fn info(&self) -> LibraryInfo {
+        LibraryInfo { path: self.path.clone(), version: self.version, mpio: self.mpio.clone() }
+    }
+}
+
+static RUNTIME_STATE: OnceLock<RuntimeState> = OnceLock::new();
+static INIT_LOCK: Mutex<()> = Mutex::new(());
 
 /// Thread-safety lock
 pub static LOCK: ReentrantMutex<()> = ReentrantMutex::new(());
 
 /// Get the library handle
 fn get_library() -> &'static Library {
-    *LIBRARY.get().expect("HDF5 library not initialized. Call hdf5::sys::init() first.")
+    RUNTIME_STATE
+        .get()
+        .expect("HDF5 library not initialized. Call hdf5::sys::init() first.")
+        .library
+}
+
+/// Pure snapshot of a handle-free probe on a candidate `libhdf5` shared library.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct CandidateProbe {
+    pub version: Version,
+    pub has_set_fapl_mpio: bool,
+    pub has_get_fapl_mpio: bool,
+    pub has_set_dxpl_mpio: bool,
+    pub has_get_dxpl_mpio: bool,
+    pub has_mpio_init_fn: bool,
+    pub has_mpio_id_global: bool,
+    pub detected_mpi_family: Option<MpiFamily>,
+}
+
+/// Pure decision function for whether a probed candidate satisfies the caller's requirements.
+pub(crate) fn evaluate_candidate_probe(
+    probe: &CandidateProbe,
+    require_mpio: bool,
+    expected_mpi_family: Option<MpiFamily>,
+) -> Result<MpioCapability, CandidateRejection> {
+    if probe.version < (Version { major: 1, minor: 10, micro: 4 }) {
+        return Err(CandidateRejection::UnsupportedHdf5Version(probe.version));
+    }
+
+    let mut missing = Vec::new();
+    if !probe.has_set_fapl_mpio {
+        missing.push("H5Pset_fapl_mpio");
+    }
+    if !probe.has_get_fapl_mpio {
+        missing.push("H5Pget_fapl_mpio");
+    }
+    if !probe.has_set_dxpl_mpio {
+        missing.push("H5Pset_dxpl_mpio");
+    }
+    if !probe.has_get_dxpl_mpio {
+        missing.push("H5Pget_dxpl_mpio");
+    }
+
+    let driver_id_result = match probe.version.major {
+        1 => {
+            if probe.has_mpio_init_fn {
+                Ok(MpioDriverIdSymbol::H5fdMpioInit)
+            } else {
+                missing.push("H5FD_mpio_init");
+                Err(MpioUnavailableReason::MissingSymbols { missing: missing.clone() })
+            }
+        }
+        2 => {
+            if probe.has_mpio_id_global {
+                Ok(MpioDriverIdSymbol::H5fdMpioIdGlobal)
+            } else {
+                missing.push("H5FD_MPIO_id_g");
+                Err(MpioUnavailableReason::MissingSymbols { missing: missing.clone() })
+            }
+        }
+        _ => Err(MpioUnavailableReason::UnsupportedHdf5Major { version: probe.version }),
+    };
+
+    let mpio_capability = match driver_id_result {
+        Ok(driver_id_symbol) if missing.is_empty() => {
+            MpioCapability::Available { driver_id_symbol, mpi_family: probe.detected_mpi_family }
+        }
+        Ok(_) => MpioCapability::Unavailable(MpioUnavailableReason::MissingSymbols { missing }),
+        Err(reason) => MpioCapability::Unavailable(reason),
+    };
+
+    if require_mpio {
+        match &mpio_capability {
+            MpioCapability::Available { mpi_family, .. } => {
+                if let (Some(expected), Some(found)) = (expected_mpi_family, *mpi_family) {
+                    if expected != found {
+                        return Err(CandidateRejection::MpiFamilyMismatch { expected, found });
+                    }
+                }
+            }
+            MpioCapability::Unavailable(MpioUnavailableReason::UnsupportedHdf5Major {
+                version,
+            }) => {
+                return Err(CandidateRejection::UnsupportedHdf5MajorForMpio(*version));
+            }
+            MpioCapability::Unavailable(MpioUnavailableReason::MissingSymbols { missing }) => {
+                return Err(CandidateRejection::MissingMpioSymbols(missing.clone()));
+            }
+        }
+    }
+
+    Ok(mpio_capability)
+}
+
+/// Pure decision function validating an already-latched library against requested options.
+pub(crate) fn validate_latched_info(
+    latched: &LibraryInfo,
+    options: &LibraryInitOptions,
+) -> Result<(), LibraryInitError> {
+    if options.require_mpio {
+        match &latched.mpio {
+            MpioCapability::Available { mpi_family, .. } => {
+                if let (Some(expected), Some(found)) = (options.mpi_family, *mpi_family) {
+                    if expected != found {
+                        return Err(LibraryInitError::AlreadyLatchedMpiFamilyMismatch {
+                            loaded_path: latched.path.clone(),
+                            expected,
+                            found,
+                        });
+                    }
+                }
+            }
+            MpioCapability::Unavailable(reason) => {
+                return Err(LibraryInitError::AlreadyLatchedWithoutMpio {
+                    loaded_path: latched.path.clone(),
+                    version: latched.version,
+                    reason: reason.clone(),
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Heuristic MPI family detection from library filename/path.
+pub(crate) fn detect_mpi_family_from_path(path: &str) -> Option<MpiFamily> {
+    let lower = path.to_ascii_lowercase();
+    if lower.contains("openmpi") || lower.contains("ompi") {
+        Some(MpiFamily::OpenMpi)
+    } else if lower.contains("mpich") || lower.contains("mvapich") || lower.contains("impi") {
+        Some(MpiFamily::Mpich)
+    } else {
+        None
+    }
+}
+
+/// Handle-free detection of an already-loaded in-process `libmpi` family via `RTLD_DEFAULT`.
+#[cfg(unix)]
+fn detect_in_process_mpi_family() -> Option<MpiFamily> {
+    unsafe {
+        let has_ompi = !libc::dlsym(libc::RTLD_DEFAULT, c"ompi_mpi_comm_world".as_ptr()).is_null();
+        let has_mpich = !libc::dlsym(libc::RTLD_DEFAULT, c"MPIR_Version_string".as_ptr()).is_null()
+            || !libc::dlsym(libc::RTLD_DEFAULT, c"MPID_Init".as_ptr()).is_null();
+        match (has_ompi, has_mpich) {
+            (true, false) => Some(MpiFamily::OpenMpi),
+            (false, true) => Some(MpiFamily::Mpich),
+            _ => None,
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn detect_in_process_mpi_family() -> Option<MpiFamily> {
+    None
+}
+
+fn has_non_null_symbol(lib: &Library, name: &[u8]) -> bool {
+    unsafe { lib.get::<*const c_void>(name) }.is_ok_and(|sym| !(*sym).is_null())
+}
+
+/// Handle-free detection of a candidate `libhdf5`'s MPI family via its dynamic symbol table
+/// (including `DT_NEEDED` dependencies) and filename.
+fn detect_candidate_mpi_family(lib: &Library, path: &str) -> Option<MpiFamily> {
+    let has_ompi = has_non_null_symbol(lib, b"ompi_mpi_comm_world");
+    let has_mpich =
+        has_non_null_symbol(lib, b"MPIR_Version_string") || has_non_null_symbol(lib, b"MPID_Init");
+    match (has_ompi, has_mpich) {
+        (true, false) => Some(MpiFamily::OpenMpi),
+        (false, true) => Some(MpiFamily::Mpich),
+        _ => detect_mpi_family_from_path(path),
+    }
 }
 
 /// Returns the list of default library names/paths to try when loading HDF5.
@@ -963,105 +1594,460 @@ fn default_library_candidates() -> Vec<&'static str> {
     }
 }
 
-/// Initialize the HDF5 library by loading it from the specified path.
-pub fn init(path: Option<&str>) -> Result<(), String> {
-    if LIBRARY.get().is_some() {
-        return Ok(());
+/// Returns the list of default candidate library paths when MPIO support is required.
+///
+/// Never includes known serial-only names (`libhdf5_serial.so`, `.../hdf5/serial/...`).
+/// Includes Debian/Ubuntu `libhdf5_openmpi.so` / `libhdf5_mpich.so` paths ordered according
+/// to the expected or detected [`MpiFamily`].
+pub(crate) fn parallel_library_candidates(mpi_family: Option<MpiFamily>) -> Vec<&'static str> {
+    #[cfg(target_os = "macos")]
+    {
+        let _ = mpi_family;
+        vec![
+            "/opt/homebrew/opt/hdf5-mpi/lib/libhdf5.dylib",
+            "/opt/homebrew/lib/libhdf5.dylib",
+            "/usr/local/opt/hdf5-mpi/lib/libhdf5.dylib",
+            "/usr/local/lib/libhdf5.dylib",
+            "libhdf5.dylib",
+        ]
     }
-
-    let (library, resolved_path) = if let Some(p) = path {
-        let lib = unsafe { Library::new(p) }
-            .map_err(|e| format!("Failed to load HDF5 library from {}: {}", p, e))?;
-        (lib, p.to_string())
-    } else {
-        let candidates = default_library_candidates();
-        let mut last_err = String::new();
-        let mut loaded = None;
-        for name in &candidates {
-            match unsafe { Library::new(*name) } {
-                Ok(lib) => {
-                    loaded = Some((lib, name.to_string()));
-                    break;
-                }
-                Err(e) => {
-                    last_err = format!("{}", e);
-                }
+    #[cfg(target_os = "linux")]
+    {
+        let mut out = vec!["libhdf5.so"];
+        let openmpi_paths = [
+            "libhdf5_openmpi.so",
+            "/usr/lib/x86_64-linux-gnu/hdf5/openmpi/libhdf5.so",
+            "/usr/lib/aarch64-linux-gnu/hdf5/openmpi/libhdf5.so",
+            "/usr/lib/x86_64-linux-gnu/libhdf5_openmpi.so",
+            "/usr/lib/aarch64-linux-gnu/libhdf5_openmpi.so",
+            "/usr/lib64/openmpi/lib/libhdf5.so",
+        ];
+        let mpich_paths = [
+            "libhdf5_mpich.so",
+            "/usr/lib/x86_64-linux-gnu/hdf5/mpich/libhdf5.so",
+            "/usr/lib/aarch64-linux-gnu/hdf5/mpich/libhdf5.so",
+            "/usr/lib/x86_64-linux-gnu/libhdf5_mpich.so",
+            "/usr/lib/aarch64-linux-gnu/libhdf5_mpich.so",
+            "/usr/lib64/mpich/lib/libhdf5.so",
+        ];
+        match mpi_family {
+            Some(MpiFamily::OpenMpi) => out.extend_from_slice(&openmpi_paths),
+            Some(MpiFamily::Mpich) => out.extend_from_slice(&mpich_paths),
+            None => {
+                out.extend_from_slice(&openmpi_paths);
+                out.extend_from_slice(&mpich_paths);
             }
         }
-        loaded.ok_or_else(|| {
-            format!(
-                "Failed to load HDF5 library. Tried: {:?}. Last error: {}",
-                candidates, last_err
-            )
-        })?
-    };
-
-    // Leak the library handle to prevent dlclose() on exit.
-    // HDF5 has problematic cleanup routines that can cause "infinite loop closing library"
-    // and SIGSEGV if the library is unloaded while HDF5 internal state still exists.
-    // This is safe because we only load the library once per process and it should
-    // remain loaded until process exit.
-    let library = Box::leak(Box::new(library));
-
-    LIBRARY.set(library).map_err(|_| "Library already initialized".to_string())?;
-    LIBRARY_PATH.set(resolved_path).map_err(|_| "Library path already set".to_string())?;
-
-    // Initialize HDF5
-    unsafe {
-        H5open();
+        out.extend_from_slice(&[
+            "/usr/lib64/libhdf5.so",
+            "/usr/lib/libhdf5.so",
+            "/usr/local/lib/libhdf5.so",
+        ]);
+        out
     }
-
-    // Check HDF5 version (require 1.10.4 or later)
-    check_hdf5_version()?;
-
-    Ok(())
+    #[cfg(target_os = "windows")]
+    {
+        let _ = mpi_family;
+        vec!["hdf5.dll"]
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+    {
+        let _ = mpi_family;
+        vec!["libhdf5.so"]
+    }
 }
 
-/// Check that the HDF5 library version is at least 1.10.4 and store the version.
-/// Returns an error if the version is too old.
-fn check_hdf5_version() -> Result<(), String> {
+fn build_candidate_list(
+    options: &LibraryInitOptions,
+    effective_family: Option<MpiFamily>,
+) -> Vec<String> {
+    let mut candidates = options.candidates.clone();
+    if options.search_defaults {
+        let defaults = if options.require_mpio {
+            parallel_library_candidates(effective_family)
+        } else {
+            default_library_candidates()
+        };
+        for d in defaults {
+            if !candidates.iter().any(|c| c == d) {
+                candidates.push(d.to_string());
+            }
+        }
+    }
+    candidates
+}
+
+/// Handle-free probe of a loaded candidate `Library`.
+///
+/// Inspects required symbols via pure `dlsym` *before* calling any HDF5 C function so
+/// serial libraries are rejected under `require_mpio` without executing any HDF5 code
+/// (which could register `atexit(H5_term_library)` handlers that would SIGSEGV after
+/// `dlclose`). Returns `(result, invoked_hdf5_code)` so callers never `dlclose` a library
+/// whose C code was entered.
+fn probe_candidate_library(
+    lib: &Library,
+    path: &str,
+    require_mpio: bool,
+    expected_mpi_family: Option<MpiFamily>,
+) -> (Result<CandidateProbe, CandidateRejection>, bool) {
+    let get_ver: Symbol<unsafe extern "C" fn(*mut c_uint, *mut c_uint, *mut c_uint) -> herr_t> =
+        match unsafe { lib.get(b"H5get_libversion") } {
+            Ok(sym) => sym,
+            Err(_) => {
+                return (Err(CandidateRejection::MissingCoreSymbol("H5get_libversion")), false)
+            }
+        };
+    if unsafe { lib.get::<unsafe extern "C" fn() -> herr_t>(b"H5open") }.is_err() {
+        return (Err(CandidateRejection::MissingCoreSymbol("H5open")), false);
+    }
+
+    let has_set_fapl_mpio = has_non_null_symbol(lib, b"H5Pset_fapl_mpio");
+    let has_get_fapl_mpio = has_non_null_symbol(lib, b"H5Pget_fapl_mpio");
+    let has_set_dxpl_mpio = has_non_null_symbol(lib, b"H5Pset_dxpl_mpio");
+    let has_get_dxpl_mpio = has_non_null_symbol(lib, b"H5Pget_dxpl_mpio");
+    let has_mpio_init_fn = has_non_null_symbol(lib, b"H5FD_mpio_init");
+    let has_mpio_id_global = has_non_null_symbol(lib, b"H5FD_MPIO_id_g");
+    let detected_mpi_family = detect_candidate_mpi_family(lib, path);
+
+    // Pre-check MPIO symbols and MPI family via pure dlsym before calling H5get_libversion
+    // so serial libraries can be cleanly rejected and dlclosed without ever running HDF5 code.
+    if require_mpio {
+        let mut missing = Vec::new();
+        if !has_set_fapl_mpio {
+            missing.push("H5Pset_fapl_mpio");
+        }
+        if !has_get_fapl_mpio {
+            missing.push("H5Pget_fapl_mpio");
+        }
+        if !has_set_dxpl_mpio {
+            missing.push("H5Pset_dxpl_mpio");
+        }
+        if !has_get_dxpl_mpio {
+            missing.push("H5Pget_dxpl_mpio");
+        }
+        if !has_mpio_init_fn && !has_mpio_id_global {
+            missing.push("H5FD_mpio_init / H5FD_MPIO_id_g");
+        }
+        if !missing.is_empty() {
+            return (Err(CandidateRejection::MissingMpioSymbols(missing)), false);
+        }
+        if let (Some(expected), Some(found)) = (expected_mpi_family, detected_mpi_family) {
+            if expected != found {
+                return (Err(CandidateRejection::MpiFamilyMismatch { expected, found }), false);
+            }
+        }
+    }
+
     let mut major: c_uint = 0;
     let mut minor: c_uint = 0;
     let mut release: c_uint = 0;
-    unsafe {
-        H5get_libversion(&mut major, &mut minor, &mut release);
+    let rc = unsafe { get_ver(&mut major, &mut minor, &mut release) };
+    if rc < 0 {
+        return (Err(CandidateRejection::VersionQueryFailed(rc)), true);
     }
-
-    // Store the version for later use
     let version = Version { major: major as u8, minor: minor as u8, micro: release as u8 };
-    let _ = HDF5_RUNTIME_VERSION.set(version);
 
-    // Check minimum version: 1.10.4
-    if major < 1 || (major == 1 && minor < 10) || (major == 1 && minor == 10 && release < 4) {
-        return Err(format!(
-            "HDF5 {}.{}.{} is not supported. Minimum required version is 1.10.4",
-            major, minor, release
-        ));
+    (
+        Ok(CandidateProbe {
+            version,
+            has_set_fapl_mpio,
+            has_get_fapl_mpio,
+            has_set_dxpl_mpio,
+            has_get_dxpl_mpio,
+            has_mpio_init_fn,
+            has_mpio_id_global,
+            detected_mpi_family,
+        }),
+        true,
+    )
+}
+
+fn load_mpio_symbols(
+    lib: &'static Library,
+    driver_id_symbol: MpioDriverIdSymbol,
+) -> Option<MpioSymbols> {
+    unsafe {
+        let set_fapl_mpio_ptr = (*lib
+            .get::<Option<unsafe extern "C" fn(hid_t, *mut c_void, *mut c_void) -> herr_t>>(
+                b"H5Pset_fapl_mpio",
+            )
+            .ok()?)?;
+        let set_fapl_mpio_int = (*lib
+            .get::<Option<unsafe extern "C" fn(hid_t, c_int, c_int) -> herr_t>>(b"H5Pset_fapl_mpio")
+            .ok()?)?;
+        let get_fapl_mpio_ptr = (*lib
+            .get::<Option<unsafe extern "C" fn(hid_t, *mut *mut c_void, *mut *mut c_void) -> herr_t>>(
+                b"H5Pget_fapl_mpio",
+            )
+            .ok()?)?;
+        let get_fapl_mpio_int = (*lib
+            .get::<Option<unsafe extern "C" fn(hid_t, *mut c_int, *mut c_int) -> herr_t>>(
+                b"H5Pget_fapl_mpio",
+            )
+            .ok()?)?;
+        let set_dxpl_mpio = (*lib
+            .get::<Option<unsafe extern "C" fn(hid_t, H5FD_mpio_xfer_t) -> herr_t>>(
+                b"H5Pset_dxpl_mpio",
+            )
+            .ok()?)?;
+        let get_dxpl_mpio = (*lib
+            .get::<Option<unsafe extern "C" fn(hid_t, *mut H5FD_mpio_xfer_t) -> herr_t>>(
+                b"H5Pget_dxpl_mpio",
+            )
+            .ok()?)?;
+        let mpio_init_fn = lib
+            .get::<Option<unsafe extern "C" fn() -> hid_t>>(b"H5FD_mpio_init")
+            .ok()
+            .and_then(|sym| *sym);
+        let mpio_id_global = lib
+            .get::<*const hid_t>(b"H5FD_MPIO_id_g")
+            .ok()
+            .filter(|sym| !(*sym).is_null())
+            .map(|sym| *sym);
+
+        Some(MpioSymbols {
+            set_fapl_mpio_ptr,
+            set_fapl_mpio_int,
+            get_fapl_mpio_ptr,
+            get_fapl_mpio_int,
+            set_dxpl_mpio,
+            get_dxpl_mpio,
+            driver_id_symbol,
+            mpio_init_fn,
+            mpio_id_global,
+        })
     }
-    Ok(())
+}
+
+/// Pre-latch initialization and capability verification for the runtime-loaded HDF5 library.
+///
+/// Probes candidates without creating HDF5 handles or calling MPI, then publishes the
+/// loaded library handle, path, version, and MPIO capability atomically into process-global
+/// state.
+///
+/// If a library is already latched:
+/// - Returns `Ok(info)` when the latched library satisfies `options`.
+/// - Returns `Err(LibraryInitError::AlreadyLatchedWithoutMpio { .. })` when `options.require_mpio`
+///   is `true` and the latched library does not support MPIO (never falls back to serial).
+pub fn init_library(options: &LibraryInitOptions) -> Result<LibraryInfo, LibraryInitError> {
+    if let Some(state) = RUNTIME_STATE.get() {
+        let info = state.info();
+        validate_latched_info(&info, options)?;
+        return Ok(info);
+    }
+
+    let _init_guard = INIT_LOCK.lock();
+
+    // Re-check under INIT_LOCK in case a concurrent caller just latched the library.
+    if let Some(state) = RUNTIME_STATE.get() {
+        let info = state.info();
+        validate_latched_info(&info, options)?;
+        return Ok(info);
+    }
+
+    let effective_family = options.mpi_family.or_else(detect_in_process_mpi_family);
+    let candidates = build_candidate_list(options, effective_family);
+    let mut attempts = Vec::new();
+
+    for candidate in candidates {
+        let lib = match unsafe { Library::new(&candidate) } {
+            Ok(lib) => lib,
+            Err(e) => {
+                attempts.push(CandidateAttempt {
+                    path: candidate,
+                    reason: CandidateRejection::LoadFailed(e.to_string()),
+                });
+                continue;
+            }
+        };
+
+        let (probe_res, invoked_hdf5) =
+            probe_candidate_library(&lib, &candidate, options.require_mpio, effective_family);
+        let probe = match probe_res {
+            Ok(probe) => probe,
+            Err(reason) => {
+                if invoked_hdf5 {
+                    // Never dlclose a library whose HDF5 code ran (may have registered atexit).
+                    std::mem::forget(lib);
+                }
+                attempts.push(CandidateAttempt { path: candidate, reason });
+                continue;
+            }
+        };
+
+        let mpio = match evaluate_candidate_probe(&probe, options.require_mpio, effective_family) {
+            Ok(cap) => cap,
+            Err(reason) => {
+                if invoked_hdf5 {
+                    std::mem::forget(lib);
+                }
+                attempts.push(CandidateAttempt { path: candidate, reason });
+                continue;
+            }
+        };
+
+        // Leak the accepted library handle to prevent dlclose() on exit.
+        // HDF5 has problematic cleanup routines that can cause "infinite loop closing library"
+        // and SIGSEGV if the library is unloaded while HDF5 internal state still exists.
+        let leaked: &'static Library = Box::leak(Box::new(lib));
+
+        let mpio_symbols = match &mpio {
+            MpioCapability::Available { driver_id_symbol, .. } => {
+                load_mpio_symbols(leaked, *driver_id_symbol)
+            }
+            MpioCapability::Unavailable(_) => None,
+        };
+
+        // Initialize HDF5 before publishing RUNTIME_STATE so concurrent readers never observe
+        // an uninitialized library or half-populated metadata.
+        unsafe {
+            if let Ok(h5open) = leaked.get::<unsafe extern "C" fn() -> herr_t>(b"H5open") {
+                h5open();
+            }
+        }
+
+        let state = RuntimeState {
+            library: leaked,
+            path: candidate,
+            version: probe.version,
+            mpio,
+            mpio_symbols,
+        };
+        let info = state.info();
+        let _ = RUNTIME_STATE.set(state);
+        return Ok(info);
+    }
+
+    if options.require_mpio {
+        Err(LibraryInitError::NoParallelLibraryFound { attempts })
+    } else {
+        Err(LibraryInitError::LoadFailed { attempts })
+    }
+}
+
+/// Requires a parallel HDF5 library with verified MPIO support before `LIBRARY` is latched.
+///
+/// If `path` is `Some`, only that library path is probed; if `None`, parallel default
+/// candidates (including `libhdf5_openmpi.so` / `libhdf5_mpich.so`) are probed.
+/// Never falls back silently to a serial `libhdf5`.
+pub fn require_mpio(path: Option<&str>) -> Result<LibraryInfo, LibraryInitError> {
+    let opts = match path {
+        Some(p) => LibraryInitOptions::require_mpio().with_path(p),
+        None => LibraryInitOptions::require_mpio(),
+    };
+    init_library(&opts)
+}
+
+/// Like [`require_mpio`], additionally constraining the MPI implementation family.
+pub fn require_mpio_with_family(
+    path: Option<&str>,
+    family: MpiFamily,
+) -> Result<LibraryInfo, LibraryInitError> {
+    let opts = match path {
+        Some(p) => LibraryInitOptions::require_mpio().with_path(p).with_mpi_family(family),
+        None => LibraryInitOptions::require_mpio().with_mpi_family(family),
+    };
+    init_library(&opts)
+}
+
+/// Initialize the HDF5 library by loading it from the specified path.
+pub fn init(path: Option<&str>) -> Result<(), String> {
+    let opts = match path {
+        Some(p) => LibraryInitOptions::new().with_path(p),
+        None => LibraryInitOptions::new(),
+    };
+    init_library(&opts).map(|_| ()).map_err(|e| e.to_string())
 }
 
 /// Check if the library is initialized.
 pub fn is_initialized() -> bool {
-    LIBRARY.get().is_some()
+    RUNTIME_STATE.get().is_some()
+}
+
+/// Returns the latched library metadata and capability summary, or `None` if not yet latched.
+pub fn library_info() -> Option<LibraryInfo> {
+    RUNTIME_STATE.get().map(RuntimeState::info)
+}
+
+/// Returns `true` if the latched HDF5 library provides verified MPIO support.
+pub fn has_mpio() -> bool {
+    RUNTIME_STATE.get().is_some_and(|s| s.mpio.is_available())
+}
+
+/// Verifies that the currently latched HDF5 library supports MPIO, returning a typed error if not.
+pub fn require_latched_mpio() -> Result<LibraryInfo, LibraryInitError> {
+    let state = RUNTIME_STATE.get().ok_or(LibraryInitError::NotInitialized)?;
+    let info = state.info();
+    validate_latched_info(&info, &LibraryInitOptions::require_mpio())?;
+    Ok(info)
+}
+
+/// Resolves the MPIO virtual file driver ID on the latched parallel HDF5 library.
+///
+/// Uses `H5FD_mpio_init()` on HDF5 1.x and `H5FD_MPIO_id_g` on HDF5 2.x.
+pub fn mpio_driver_id() -> Result<hid_t, LibraryInitError> {
+    let state = RUNTIME_STATE.get().ok_or(LibraryInitError::NotInitialized)?;
+    let syms = state.mpio_symbols.as_ref().ok_or_else(|| {
+        let reason = match &state.mpio {
+            MpioCapability::Unavailable(r) => r.clone(),
+            MpioCapability::Available { .. } => {
+                MpioUnavailableReason::MissingSymbols { missing: vec!["MPIO symbols"] }
+            }
+        };
+        LibraryInitError::AlreadyLatchedWithoutMpio {
+            loaded_path: state.path.clone(),
+            version: state.version,
+            reason,
+        }
+    })?;
+
+    let _guard = LOCK.lock();
+    let id = unsafe {
+        match syms.driver_id_symbol {
+            MpioDriverIdSymbol::H5fdMpioInit => {
+                let init_fn = syms
+                    .mpio_init_fn
+                    .ok_or(LibraryInitError::InvalidMpioDriverId(H5I_INVALID_HID))?;
+                init_fn()
+            }
+            MpioDriverIdSymbol::H5fdMpioIdGlobal => {
+                let ptr = syms
+                    .mpio_id_global
+                    .filter(|p| !p.is_null())
+                    .ok_or(LibraryInitError::InvalidMpioDriverId(H5I_INVALID_HID))?;
+                let mut id = *ptr;
+                if id == H5I_INVALID_HID {
+                    if let Some(init_fn) = syms.mpio_init_fn {
+                        id = init_fn();
+                    }
+                }
+                id
+            }
+        }
+    };
+
+    if id == H5I_INVALID_HID || id < 0 {
+        return Err(LibraryInitError::InvalidMpioDriverId(id));
+    }
+    Ok(id)
 }
 
 /// Get the library path.
 pub fn library_path() -> Option<String> {
-    LIBRARY_PATH.get().cloned()
+    RUNTIME_STATE.get().map(|s| s.path.clone())
 }
 
 /// Get the runtime HDF5 library version.
 /// Returns None if the library has not been initialized.
 pub fn hdf5_version() -> Option<Version> {
-    HDF5_RUNTIME_VERSION.get().copied()
+    RUNTIME_STATE.get().map(|s| s.version)
 }
 
 /// Check if the HDF5 library version is at least the specified version.
 /// Returns false if the library has not been initialized.
 pub fn hdf5_version_at_least(major: u8, minor: u8, micro: u8) -> bool {
-    match HDF5_RUNTIME_VERSION.get() {
-        Some(version) => *version >= Version { major, minor, micro },
+    match RUNTIME_STATE.get() {
+        Some(state) => state.version >= Version { major, minor, micro },
         None => false,
     }
 }
@@ -2049,6 +3035,175 @@ hdf5_function!(
     H5Pget_create_intermediate_group,
     fn(plist_id: hid_t, crt_intmd: *mut c_uint) -> herr_t
 );
+
+// MPIO property list functions (loaded dynamically without panicking on serial libraries)
+
+/// `H5Pset_fapl_mpio` for pointer-ABI MPI handles (e.g. Open MPI).
+/// Returns `None` if the loaded library does not support MPIO.
+///
+/// # Safety
+///
+/// The latched parallel `libhdf5` must use pointer-sized MPI handles, `fapl_id` must be a
+/// valid FAPL identifier, `comm`/`info` must be valid MPI handles (or `MPI_INFO_NULL`), and
+/// MPI must be initialized on a permitted thread.
+pub unsafe fn H5Pset_fapl_mpio_ptr(
+    fapl_id: hid_t,
+    comm: *mut c_void,
+    info: *mut c_void,
+) -> Option<herr_t> {
+    let syms = RUNTIME_STATE.get()?.mpio_symbols.as_ref()?;
+    Some((syms.set_fapl_mpio_ptr)(fapl_id, comm, info))
+}
+
+/// `H5Pset_fapl_mpio` for `c_int`-ABI MPI handles (e.g. MPICH).
+/// Returns `None` if the loaded library does not support MPIO.
+///
+/// # Safety
+///
+/// The latched parallel `libhdf5` must use `c_int`-sized MPI handles, `fapl_id` must be a
+/// valid FAPL identifier, `comm`/`info` must be valid MPI handles (or `MPI_INFO_NULL`), and
+/// MPI must be initialized on a permitted thread.
+pub unsafe fn H5Pset_fapl_mpio_int(fapl_id: hid_t, comm: c_int, info: c_int) -> Option<herr_t> {
+    let syms = RUNTIME_STATE.get()?.mpio_symbols.as_ref()?;
+    Some((syms.set_fapl_mpio_int)(fapl_id, comm, info))
+}
+
+/// `H5Pset_fapl_mpio` dispatched by [`RawMpiComm`] / [`RawMpiInfo`] C handle ABI.
+///
+/// Returns `Err(LibraryInitError::MpiHandleAbiMismatch)` if `comm` and `info` have
+/// different ABIs, or `Err(LibraryInitError::AlreadyLatchedWithoutMpio)` /
+/// `Err(LibraryInitError::NotInitialized)` if MPIO is unavailable.
+///
+/// # Safety
+///
+/// `comm` and `info` must be valid MPI handles (or `MPI_INFO_NULL`) matching the C handle
+/// ABI of the in-process `libmpi` used by the latched parallel `libhdf5`, `fapl_id` must be
+/// a valid FAPL identifier, and MPI must be initialized on a permitted thread.
+pub unsafe fn H5Pset_fapl_mpio(
+    fapl_id: hid_t,
+    comm: RawMpiComm,
+    info: RawMpiInfo,
+) -> Result<herr_t, LibraryInitError> {
+    let state = RUNTIME_STATE.get().ok_or(LibraryInitError::NotInitialized)?;
+    let syms = state.mpio_symbols.as_ref().ok_or_else(|| {
+        let reason = match &state.mpio {
+            MpioCapability::Unavailable(r) => r.clone(),
+            MpioCapability::Available { .. } => {
+                MpioUnavailableReason::MissingSymbols { missing: vec!["H5Pset_fapl_mpio"] }
+            }
+        };
+        LibraryInitError::AlreadyLatchedWithoutMpio {
+            loaded_path: state.path.clone(),
+            version: state.version,
+            reason,
+        }
+    })?;
+    match (comm, info) {
+        (RawMpiComm::Pointer(c), RawMpiInfo::Pointer(i)) => {
+            Ok((syms.set_fapl_mpio_ptr)(fapl_id, c, i))
+        }
+        (RawMpiComm::Int(c), RawMpiInfo::Int(i)) => Ok((syms.set_fapl_mpio_int)(fapl_id, c, i)),
+        (c, i) => Err(LibraryInitError::MpiHandleAbiMismatch { comm: c.abi(), info: i.abi() }),
+    }
+}
+
+/// `H5Pget_fapl_mpio` for pointer-ABI MPI handles (e.g. Open MPI).
+/// Returns `None` if the loaded library does not support MPIO.
+///
+/// # Safety
+///
+/// The latched parallel `libhdf5` must use pointer-sized MPI handles, `comm`/`info` must be
+/// valid writable out-pointers (or null if ignored by HDF5), and this collective call must
+/// run between `MPI_Init*` and `MPI_Finalize` on a permitted thread.
+pub unsafe fn H5Pget_fapl_mpio_ptr(
+    fapl_id: hid_t,
+    comm: *mut *mut c_void,
+    info: *mut *mut c_void,
+) -> Option<herr_t> {
+    let syms = RUNTIME_STATE.get()?.mpio_symbols.as_ref()?;
+    Some((syms.get_fapl_mpio_ptr)(fapl_id, comm, info))
+}
+
+/// `H5Pget_fapl_mpio` for `c_int`-ABI MPI handles (e.g. MPICH).
+/// Returns `None` if the loaded library does not support MPIO.
+///
+/// # Safety
+///
+/// The latched parallel `libhdf5` must use `c_int`-sized MPI handles, `comm`/`info` must be
+/// valid writable out-pointers (or null if ignored by HDF5), and this collective call must
+/// run between `MPI_Init*` and `MPI_Finalize` on a permitted thread.
+pub unsafe fn H5Pget_fapl_mpio_int(
+    fapl_id: hid_t,
+    comm: *mut c_int,
+    info: *mut c_int,
+) -> Option<herr_t> {
+    let syms = RUNTIME_STATE.get()?.mpio_symbols.as_ref()?;
+    Some((syms.get_fapl_mpio_int)(fapl_id, comm, info))
+}
+
+/// `H5Pget_fapl_mpio` dispatched by [`MpiHandleAbi`].
+///
+/// # Safety
+///
+/// `abi` must match the C `MPI_Comm` / `MPI_Info` width of the in-process `libmpi`.
+/// On success, HDF5 returns duplicated MPI handles that the caller must free.
+pub unsafe fn H5Pget_fapl_mpio(
+    fapl_id: hid_t,
+    abi: MpiHandleAbi,
+) -> Result<(herr_t, RawMpiComm, RawMpiInfo), LibraryInitError> {
+    let state = RUNTIME_STATE.get().ok_or(LibraryInitError::NotInitialized)?;
+    let syms = state.mpio_symbols.as_ref().ok_or_else(|| {
+        let reason = match &state.mpio {
+            MpioCapability::Unavailable(r) => r.clone(),
+            MpioCapability::Available { .. } => {
+                MpioUnavailableReason::MissingSymbols { missing: vec!["H5Pget_fapl_mpio"] }
+            }
+        };
+        LibraryInitError::AlreadyLatchedWithoutMpio {
+            loaded_path: state.path.clone(),
+            version: state.version,
+            reason,
+        }
+    })?;
+    match abi {
+        MpiHandleAbi::Pointer => {
+            let mut comm: *mut c_void = std::ptr::null_mut();
+            let mut info: *mut c_void = std::ptr::null_mut();
+            let rc = (syms.get_fapl_mpio_ptr)(fapl_id, &mut comm, &mut info);
+            Ok((rc, RawMpiComm::Pointer(comm), RawMpiInfo::Pointer(info)))
+        }
+        MpiHandleAbi::Int => {
+            let mut comm: c_int = 0;
+            let mut info: c_int = 0;
+            let rc = (syms.get_fapl_mpio_int)(fapl_id, &mut comm, &mut info);
+            Ok((rc, RawMpiComm::Int(comm), RawMpiInfo::Int(info)))
+        }
+    }
+}
+
+/// `H5Pset_dxpl_mpio` - sets the MPI-IO dataset transfer mode (`H5FD_mpio_xfer_t`).
+/// Returns `None` if the loaded library does not support MPIO.
+///
+/// # Safety
+///
+/// `dxpl_id` must be a valid HDF5 dataset transfer property list identifier, and HDF5 calls
+/// must be synchronized via [`LOCK`].
+pub unsafe fn H5Pset_dxpl_mpio(dxpl_id: hid_t, xfer_mode: H5FD_mpio_xfer_t) -> Option<herr_t> {
+    let syms = RUNTIME_STATE.get()?.mpio_symbols.as_ref()?;
+    Some((syms.set_dxpl_mpio)(dxpl_id, xfer_mode))
+}
+
+/// `H5Pget_dxpl_mpio` - queries the MPI-IO dataset transfer mode (`H5FD_mpio_xfer_t`).
+/// Returns `None` if the loaded library does not support MPIO.
+///
+/// # Safety
+///
+/// `dxpl_id` must be a valid HDF5 dataset transfer property list identifier, `xfer_mode` must
+/// be a valid writable pointer, and HDF5 calls must be synchronized via [`LOCK`].
+pub unsafe fn H5Pget_dxpl_mpio(dxpl_id: hid_t, xfer_mode: *mut H5FD_mpio_xfer_t) -> Option<herr_t> {
+    let syms = RUNTIME_STATE.get()?.mpio_symbols.as_ref()?;
+    Some((syms.get_dxpl_mpio)(dxpl_id, xfer_mode))
+}
 
 // H5R (Reference)
 hdf5_function!(

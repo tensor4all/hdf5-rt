@@ -4,10 +4,11 @@ use std::ptr;
 
 use crate::sys::h5s::H5Sencode;
 
+use crate::sys::h5::hssize_t;
 use crate::sys::h5s::{
     H5S_class_t, H5Scopy, H5Screate, H5Screate_simple, H5Sdecode, H5Sget_select_npoints,
     H5Sget_simple_extent_dims, H5Sget_simple_extent_ndims, H5Sget_simple_extent_npoints,
-    H5Sget_simple_extent_type, H5Sselect_valid, H5S_UNLIMITED,
+    H5Sget_simple_extent_type, H5Sselect_none, H5Sselect_valid, H5S_UNLIMITED,
 };
 
 use crate::hl::extents::{Extent, Extents, Ix};
@@ -72,6 +73,17 @@ unsafe fn get_simple_extents(space_id: hid_t) -> Result<SimpleExtents> {
         extents.push(Extent::new(dim, max));
     }
     Ok(SimpleExtents::from_vec(extents))
+}
+
+/// Checked conversion of a raw `H5Sget_select_npoints` / `H5Sget_simple_extent_npoints`
+/// return value (`hssize_t`), treating any negative code as an error rather than `0`.
+pub(crate) fn checked_npoints(raw: hssize_t, fn_name: &'static str) -> Result<usize> {
+    if raw < 0 {
+        return Err(Error::query()
+            .unwrap_or_else(|_| Error::Internal(format!("{fn_name} failed with code {raw}"))));
+    }
+    usize::try_from(raw)
+        .map_err(|_| Error::Internal(format!("{fn_name} returned {raw}, which overflows usize")))
 }
 
 impl Dataspace {
@@ -201,8 +213,39 @@ impl Dataspace {
     }
 
     /// Returns the number of elements in the dataspace selection.
-    pub fn selection_size(&self) -> usize {
-        h5call!(H5Sget_select_npoints(self.id())).ok().map_or(0, |x| x as _)
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the dataspace handle is invalid or `H5Sget_select_npoints`
+    /// returns a negative error code.
+    pub fn selection_size(&self) -> Result<usize> {
+        let raw = h5lock!(H5Sget_select_npoints(self.id()));
+        checked_npoints(raw, "H5Sget_select_npoints")
+    }
+
+    /// Returns the total number of elements in the dataspace extent (checked).
+    ///
+    /// Returns `Ok(0)` for `H5S_NULL` and zero-extent simple dataspaces, `Ok(1)` for
+    /// `H5S_SCALAR`, and `Err` if the dataspace handle or extent query fails.
+    pub(crate) fn checked_extent_size(&self) -> Result<usize> {
+        h5lock!(match H5Sget_simple_extent_type(self.id()) {
+            H5S_class_t::H5S_NULL => Ok(0),
+            H5S_class_t::H5S_SCALAR => Ok(1),
+            H5S_class_t::H5S_SIMPLE => {
+                let raw = H5Sget_simple_extent_npoints(self.id());
+                checked_npoints(raw, "H5Sget_simple_extent_npoints")
+            }
+            extent_type => fail!("Invalid extents type: {}", extent_type as c_int),
+        })
+    }
+
+    /// Returns a copy of this dataspace with an empty (`H5S_SEL_NONE`) selection.
+    pub fn select_none(&self) -> Result<Self> {
+        h5lock!({
+            let space = Self::from_id(h5try!(H5Scopy(self.id())))?;
+            h5try!(H5Sselect_none(space.id()));
+            Ok(space)
+        })
     }
 
     #[doc(hidden)]

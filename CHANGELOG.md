@@ -1,6 +1,26 @@
 # Changelog
 
 ## hdf5-rt unreleased
+- Added optional MPIO (`mpio` feature) parallel HDF5 support in the runtime-loaded (dlopen) backend:
+  - Loaded `H5Pset_fapl_mpio`, `H5Pget_fapl_mpio`, `H5Pset_dxpl_mpio`, `H5Pget_dxpl_mpio` and
+    version-aware MPIO driver ID resolution (`H5FD_mpio_init` on HDF5 1.x; `H5FD_MPIO_id_g` on
+    HDF5 2.x), replacing the `H5I_INVALID_HID` `globals::H5FD_MPIO` stub.
+  - Added typed pre-latch capability API (`init_library`, `require_mpio`, `require_mpio_with_family`,
+    `LibraryInitOptions`, `LibraryInfo`, `LibraryInitError`, `MpioCapability`, `MpiFamily`) with
+    handle-free candidate probing (including `libhdf5_openmpi.so` / `libhdf5_mpich.so`), atomic
+    library/path/version/MPIO state publication, and no silent fallback to serial `libhdf5`.
+  - Added borrowed-handle MPIO FAPL configuration (`FileAccessBuilder::mpio`, `MpioDriver`,
+    `RawMpiComm`, `RawMpiInfo`), post-setup `H5Pget_driver` verification (`verify_mpio_driver`),
+    separable `File::open_as_with_plists` (disallowing `OpenMode::Append` with MPIO), and explicit
+    collective `FileAccess::get_mpio_handles` (never calling MPI inside `Clone` or `Debug`).
+  - Added public `DatasetTransfer` / `DatasetTransferBuilder` / `MpioTransferMode` (DXPL) API with
+    `Reader::dxpl` / `Writer::dxpl` that deep-copies caller plists on reads before installing the
+    libc vlen allocator (no caller plist mutation).
+  - Updated `Reader::read_slice_into_raw` / `Writer::write_slice_raw` (and `read_slice` / `write_slice`)
+    for the collective empty-selection contract (local 0-element ranks on non-empty datasets select
+    `H5S_SEL_NONE` and still invoke `H5Dread`/`H5Dwrite`; zero global extent skips consistently),
+    changed `Dataspace::selection_size()` to return `Result<usize>` via checked `H5Sget_select_npoints`,
+    and added safe fixed-size pointer-free raw byte transfers (`Reader::read_bytes_into` / `Writer::write_bytes`).
 - Added `Reader::read_slice_into_raw` and `Writer::write_slice_raw` (also on `Container`):
   hyperslab read/write on raw slices in C order, with no intermediate `Vec`/`ArrayD` allocation (the same HDF5 dataspace objects
   `read_slice` builds are still created).

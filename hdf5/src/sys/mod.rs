@@ -237,13 +237,13 @@ pub mod h5f {
 
 pub mod h5fd {
     pub use super::runtime::{
-        H5FD_LOG_ALL, H5FD_LOG_ALLOC, H5FD_LOG_FILE_IO, H5FD_LOG_FILE_READ, H5FD_LOG_FILE_WRITE,
-        H5FD_LOG_FLAVOR, H5FD_LOG_FREE, H5FD_LOG_LOC_IO, H5FD_LOG_LOC_READ, H5FD_LOG_LOC_SEEK,
-        H5FD_LOG_LOC_WRITE, H5FD_LOG_META_IO, H5FD_LOG_NUM_IO, H5FD_LOG_NUM_READ,
-        H5FD_LOG_NUM_SEEK, H5FD_LOG_NUM_TRUNCATE, H5FD_LOG_NUM_WRITE, H5FD_LOG_TIME_CLOSE,
-        H5FD_LOG_TIME_IO, H5FD_LOG_TIME_OPEN, H5FD_LOG_TIME_READ, H5FD_LOG_TIME_SEEK,
-        H5FD_LOG_TIME_STAT, H5FD_LOG_TIME_TRUNCATE, H5FD_LOG_TIME_WRITE, H5FD_LOG_TRUNCATE,
-        H5FD_MEM_NTYPES,
+        H5FD_mpio_xfer_t, H5FD_LOG_ALL, H5FD_LOG_ALLOC, H5FD_LOG_FILE_IO, H5FD_LOG_FILE_READ,
+        H5FD_LOG_FILE_WRITE, H5FD_LOG_FLAVOR, H5FD_LOG_FREE, H5FD_LOG_LOC_IO, H5FD_LOG_LOC_READ,
+        H5FD_LOG_LOC_SEEK, H5FD_LOG_LOC_WRITE, H5FD_LOG_META_IO, H5FD_LOG_NUM_IO,
+        H5FD_LOG_NUM_READ, H5FD_LOG_NUM_SEEK, H5FD_LOG_NUM_TRUNCATE, H5FD_LOG_NUM_WRITE,
+        H5FD_LOG_TIME_CLOSE, H5FD_LOG_TIME_IO, H5FD_LOG_TIME_OPEN, H5FD_LOG_TIME_READ,
+        H5FD_LOG_TIME_SEEK, H5FD_LOG_TIME_STAT, H5FD_LOG_TIME_TRUNCATE, H5FD_LOG_TIME_WRITE,
+        H5FD_LOG_TRUNCATE, H5FD_MEM_NTYPES, H5FD_MPIO_COLLECTIVE, H5FD_MPIO_INDEPENDENT,
     };
 }
 
@@ -307,12 +307,16 @@ pub mod h5p {
         H5Pget_core_write_tracking,
         H5Pget_create_intermediate_group,
         H5Pget_driver,
+        H5Pget_dxpl_mpio,
         H5Pget_efile_prefix,
         H5Pget_elink_file_cache_size,
         H5Pget_external,
         H5Pget_external_count,
         H5Pget_fapl_core,
         H5Pget_fapl_family,
+        H5Pget_fapl_mpio,
+        H5Pget_fapl_mpio_int,
+        H5Pget_fapl_mpio_ptr,
         H5Pget_fapl_multi,
         H5Pget_fclose_degree,
         H5Pget_fill_time,
@@ -353,12 +357,16 @@ pub mod h5p {
         H5Pset_core_write_tracking,
         H5Pset_create_intermediate_group,
         H5Pset_deflate,
+        H5Pset_dxpl_mpio,
         H5Pset_efile_prefix,
         H5Pset_elink_file_cache_size,
         H5Pset_external,
         H5Pset_fapl_core,
         H5Pset_fapl_family,
         H5Pset_fapl_log,
+        H5Pset_fapl_mpio,
+        H5Pset_fapl_mpio_int,
+        H5Pset_fapl_mpio_ptr,
         H5Pset_fapl_multi,
         H5Pset_fapl_sec2,
         H5Pset_fapl_split,
@@ -656,7 +664,12 @@ pub fn library_path() -> Option<String> {
     runtime::library_path()
 }
 
-pub use runtime::Version;
+pub use runtime::{
+    has_mpio, init_library, library_info, mpio_driver_id, require_latched_mpio, require_mpio,
+    require_mpio_with_family, CandidateAttempt, CandidateRejection, LibraryInfo, LibraryInitError,
+    LibraryInitOptions, MpiFamily, MpiHandleAbi, MpioCapability, MpioDriverIdSymbol,
+    MpioUnavailableReason, RawMpiComm, RawMpiInfo, Version,
+};
 
 /// Get the detected HDF5 library version.
 pub fn hdf5_version() -> Option<Version> {

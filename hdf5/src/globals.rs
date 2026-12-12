@@ -24,8 +24,8 @@ macro_rules! link_hid {
     };
 }
 
-/// Fetches the driver ID using the workaround from https://github.com/HDFGroup/hdf5/issues/1809
-/// as the _init functions seem to be removed in HDF5 2.0.0
+/// Fetches the driver ID using the workaround from <https://github.com/HDFGroup/hdf5/issues/1809>
+/// as the `_init` functions seem to be removed in HDF5 2.0.0
 macro_rules! get_driver {
     ($set_driver:expr) => {{
         let fapl = h5call!(H5Pcreate(*H5P_FILE_ACCESS)).expect("should always create FAPL");
@@ -430,8 +430,14 @@ pub static H5FD_MULTI: LazyLock<hid_t> = LazyLock::new(|| {
     )))
 });
 
-// MPI-IO file driver (not supported in runtime-loading mode)
-pub static H5FD_MPIO: LazyLock<hid_t> = LazyLock::new(|| H5I_INVALID_HID);
+/// MPI-IO file driver ID resolved version-aware from a parallel `libhdf5`
+/// (`H5FD_mpio_init` on HDF5 1.x; `H5FD_MPIO_id_g` on HDF5 2.x).
+///
+/// Evaluates to `H5I_INVALID_HID` when a serial `libhdf5` is latched (never panics).
+pub static H5FD_MPIO: LazyLock<hid_t> = LazyLock::new(|| {
+    LazyLock::force(&crate::sync::LIBRARY_INIT);
+    crate::sys::mpio_driver_id().unwrap_or(H5I_INVALID_HID)
+});
 
 // Direct VFD
 #[cfg(feature = "have-direct")]

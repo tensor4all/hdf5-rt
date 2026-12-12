@@ -1,11 +1,39 @@
 use crate::sys::h5i::H5I_INVALID_HID;
 
-use super::Dataspace;
+use super::{checked_npoints, Dataspace};
 use crate::internal_prelude::*;
 
 #[test]
 fn test_dataspace_err() {
     assert_err!(Dataspace::from_id(H5I_INVALID_HID), "Invalid handle id");
+}
+
+#[test]
+fn test_selection_size_checked() -> Result<()> {
+    // Negative codes from H5Sget_select_npoints must return Err, never 0.
+    assert!(checked_npoints(-1, "H5Sget_select_npoints").is_err());
+    assert!(checked_npoints(-42, "H5Sget_select_npoints").is_err());
+    assert_eq!(checked_npoints(0, "H5Sget_select_npoints")?, 0);
+    assert_eq!(checked_npoints(17, "H5Sget_select_npoints")?, 17);
+
+    // Invalid dataspace handle must error instead of silently returning 0.
+    let invalid = Dataspace::from_handle(Handle::invalid());
+    assert!(invalid.selection_size().is_err());
+
+    // Valid selections return exact counts, including 0 for H5S_SEL_NONE.
+    let space = Dataspace::try_new([4, 3])?;
+    assert_eq!(space.selection_size()?, 12);
+    let none = space.select_none()?;
+    assert_eq!(none.selection_size()?, 0);
+
+    let scalar = Dataspace::try_new(())?;
+    assert_eq!(scalar.selection_size()?, 1);
+    let scalar_none = scalar.select_none()?;
+    assert_eq!(scalar_none.selection_size()?, 0);
+
+    let null_space = Dataspace::try_new(Extents::Null)?;
+    assert_eq!(null_space.selection_size()?, 0);
+    Ok(())
 }
 
 #[test]
