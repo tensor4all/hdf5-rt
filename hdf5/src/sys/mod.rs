@@ -41,7 +41,8 @@ pub mod h5c {
 
 pub mod h5d {
     pub use super::runtime::{
-        H5D_alloc_time_t, H5D_fill_time_t, H5D_fill_value_t, H5D_layout_t, H5Dclose, H5Dcreate2,
+        H5D_alloc_time_t, H5D_fill_time_t, H5D_fill_value_t, H5D_layout_t,
+        H5D_mpio_actual_io_mode_t, H5D_mpio_no_collective_cause_t, H5Dclose, H5Dcreate2,
         H5Dcreate_anon, H5Dflush, H5Dget_access_plist, H5Dget_chunk_info, H5Dget_create_plist,
         H5Dget_num_chunks, H5Dget_offset, H5Dget_space, H5Dget_storage_size, H5Dget_type, H5Dopen2,
         H5Dread, H5Drefresh, H5Dset_extent, H5Dwrite,
@@ -331,6 +332,8 @@ pub mod h5p {
         H5Pget_link_phase_change,
         H5Pget_mdc_config,
         H5Pget_meta_block_size,
+        H5Pget_mpio_actual_io_mode,
+        H5Pget_mpio_no_collective_cause,
         H5Pget_nfilters,
         H5Pget_nprops,
         H5Pget_obj_track_times,

@@ -1,6 +1,13 @@
 # Changelog
 
 ## hdf5-rt unreleased
+- Synced with upstream `metno/hdf5-rust` `main` at `9109694` (hdf5 0.15.4): the dataset transfer
+  property list module is now named `dataset_transfer` (was the fork-local `dataset_xfer`) and
+  gained `Reader::transfer` / `Writer::transfer`, `DatasetTransfer::actual_io_mode` /
+  `no_collective_cause` (runtime-resolved `H5Pget_mpio_actual_io_mode` /
+  `H5Pget_mpio_no_collective_cause`; errors on a serial library), and HDF5 2.3.0 as a known
+  version. `dxpl` still copies the caller's list, while `transfer` shares it so HDF5 can record
+  the transfer status there.
 - Added optional MPIO (`mpio` feature) parallel HDF5 support in the runtime-loaded (dlopen) backend:
   - Loaded `H5Pset_fapl_mpio`, `H5Pget_fapl_mpio`, `H5Pset_dxpl_mpio`, `H5Pget_dxpl_mpio` and
     version-aware MPIO driver ID resolution (`H5FD_mpio_init` on HDF5 1.x; `H5FD_MPIO_id_g` on
@@ -63,6 +70,20 @@
 ## hdf5-types unreleased
 ## hdf5-sys unreleased
 ## hdf5-src unreleased
+
+## hdf5 0.15.4
+Release date: Dec 08, 2026
+- Added `DatasetTransfer` and `DatasetTransferBuilder` (the dataset transfer property list), with `MpioTransferMode` to choose an independent or collective MPI-IO transfer (requires a parallel HDF5)
+- Added `Reader::transfer` and `Writer::transfer` to read and write datasets with a given transfer property list; with one set, a read or write of an empty selection still takes part in a collective transfer instead of returning early
+
+## hdf5-sys 0.12.8
+Release date: Dec 08, 2026
+- Added missing variants to `H5D_mpio_no_collective_cause_t`
+- Adding hdf5 2.3.0 as known version
+
+## hdf5-src 0.10.6
+Release date: Dec 08, 2026
+- Bundling hdf5 2.3.0
 
 ## hdf5 0.15.3
 Release date: Nov 24, 2026

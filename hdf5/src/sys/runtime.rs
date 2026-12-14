@@ -468,6 +468,54 @@ pub enum H5FD_mpio_xfer_t {
 pub const H5FD_MPIO_INDEPENDENT: H5FD_mpio_xfer_t = H5FD_mpio_xfer_t::H5FD_MPIO_INDEPENDENT;
 pub const H5FD_MPIO_COLLECTIVE: H5FD_mpio_xfer_t = H5FD_mpio_xfer_t::H5FD_MPIO_COLLECTIVE;
 
+/// How HDF5 actually did a dataset transfer (`H5D_mpio_actual_io_mode_t`, HDF5 1.8.8+).
+#[repr(C)]
+#[derive(Debug, Default, Copy, Clone, PartialEq, Eq, PartialOrd)]
+pub enum H5D_mpio_actual_io_mode_t {
+    /// The transfer was not collective.
+    #[default]
+    H5D_MPIO_NO_COLLECTIVE = 0,
+    /// A chunked dataset was transferred independently by each rank.
+    H5D_MPIO_CHUNK_INDEPENDENT = 1,
+    /// A chunked dataset was transferred collectively.
+    H5D_MPIO_CHUNK_COLLECTIVE = 2,
+    /// A chunked dataset was transferred with a mix of independent and collective I/O.
+    H5D_MPIO_CHUNK_MIXED = 3,
+    /// A contiguous dataset was transferred collectively.
+    H5D_MPIO_CONTIGUOUS_COLLECTIVE = 4,
+}
+
+/// Why a dataset transfer was not collective (`H5D_mpio_no_collective_cause_t`, HDF5 1.8.8+).
+///
+/// The variants are separate bits, so the values returned by
+/// `H5Pget_mpio_no_collective_cause` are combinations of them.
+#[repr(C)]
+#[derive(Debug, Copy, Clone, PartialEq, Eq, PartialOrd)]
+pub enum H5D_mpio_no_collective_cause_t {
+    /// The transfer was collective.
+    H5D_MPIO_COLLECTIVE = 0x00,
+    /// The dataset transfer property list asked for independent I/O.
+    H5D_MPIO_SET_INDEPENDENT = 0x01,
+    /// The transfer needed a datatype conversion.
+    H5D_MPIO_DATATYPE_CONVERSION = 0x02,
+    /// The transfer needed a data transform.
+    H5D_MPIO_DATA_TRANSFORMS = 0x04,
+    /// The library was built without MPI optimized types.
+    H5D_MPIO_MPI_OPT_TYPES_ENV_VAR_DISABLED = 0x08,
+    /// The dataspaces were neither simple nor scalar.
+    H5D_MPIO_NOT_SIMPLE_OR_SCALAR_DATASPACES = 0x10,
+    /// The dataset was neither contiguous nor chunked.
+    H5D_MPIO_NOT_CONTIGUOUS_OR_CHUNKED_DATASET = 0x20,
+    /// Parallel filtered writes are disabled.
+    H5D_MPIO_PARALLEL_FILTERED_WRITES_DISABLED = 0x40,
+    /// HDF5 hit an error while checking whether the transfer could be collective.
+    H5D_MPIO_ERROR_WHILE_CHECKING_COLLECTIVE_POSSIBLE = 0x80,
+    /// The transfer had no selection to do I/O on.
+    H5D_MPIO_NO_SELECTION_IO = 0x100,
+    /// Sentinel; not a cause.
+    H5D_MPIO_NO_COLLECTIVE_MAX_CAUSE = 0x200,
+}
+
 // H5FD log flags
 pub const H5FD_LOG_LOC_READ: u64 = 0x0001;
 pub const H5FD_LOG_LOC_WRITE: u64 = 0x0002;
@@ -3213,6 +3261,51 @@ pub unsafe fn H5Pset_dxpl_mpio(dxpl_id: hid_t, xfer_mode: H5FD_mpio_xfer_t) -> O
 pub unsafe fn H5Pget_dxpl_mpio(dxpl_id: hid_t, xfer_mode: *mut H5FD_mpio_xfer_t) -> Option<herr_t> {
     let syms = RUNTIME_STATE.get()?.mpio_symbols.as_ref()?;
     Some((syms.get_dxpl_mpio)(dxpl_id, xfer_mode))
+}
+
+/// `H5Pget_mpio_actual_io_mode` - how HDF5 actually did the last transfer
+/// (`H5D_mpio_actual_io_mode_t`, HDF5 1.8.8+).
+///
+/// Returns `None` if the loaded library does not support MPIO or lacks the symbol (serial
+/// builds, or a parallel build older than 1.8.8).
+///
+/// # Safety
+///
+/// `dxpl_id` must be a valid HDF5 dataset transfer property list identifier,
+/// `actual_io_mode` must be a valid writable pointer, and HDF5 calls must be synchronized
+/// via [`LOCK`].
+pub unsafe fn H5Pget_mpio_actual_io_mode(
+    dxpl_id: hid_t,
+    actual_io_mode: *mut H5D_mpio_actual_io_mode_t,
+) -> Option<herr_t> {
+    type Fn_ = unsafe extern "C" fn(hid_t, *mut H5D_mpio_actual_io_mode_t) -> herr_t;
+    if !has_mpio() {
+        return None;
+    }
+    let func: Symbol<Fn_> = get_library().get(b"H5Pget_mpio_actual_io_mode").ok()?;
+    Some(func(dxpl_id, actual_io_mode))
+}
+
+/// `H5Pget_mpio_no_collective_cause` - why the last transfer was not collective (HDF5 1.8.8+).
+///
+/// Returns `None` if the loaded library does not support MPIO or lacks the symbol (serial
+/// builds, or a parallel build older than 1.8.8).
+///
+/// # Safety
+///
+/// `dxpl_id` must be a valid HDF5 dataset transfer property list identifier, both cause
+/// pointers must be valid writable pointers, and HDF5 calls must be synchronized via [`LOCK`].
+pub unsafe fn H5Pget_mpio_no_collective_cause(
+    dxpl_id: hid_t,
+    local_no_collective_cause: *mut u32,
+    global_no_collective_cause: *mut u32,
+) -> Option<herr_t> {
+    type Fn_ = unsafe extern "C" fn(hid_t, *mut u32, *mut u32) -> herr_t;
+    if !has_mpio() {
+        return None;
+    }
+    let func: Symbol<Fn_> = get_library().get(b"H5Pget_mpio_no_collective_cause").ok()?;
+    Some(func(dxpl_id, local_no_collective_cause, global_no_collective_cause))
 }
 
 // H5R (Reference)

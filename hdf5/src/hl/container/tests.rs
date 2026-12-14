@@ -420,7 +420,7 @@ pub fn test_slice_raw_collective_empty_selection_contract() {
 #[test]
 pub fn test_raw_bytes_transfer_safety_and_compounds() {
     use crate::hl::datatype::CompoundMember;
-    use crate::hl::plist::dataset_xfer::DatasetTransfer;
+    use crate::hl::plist::dataset_transfer::DatasetTransfer;
     use hdf5_types::{VarLenArray, VarLenUnicode};
 
     with_tmp_file(|file| {

@@ -7,7 +7,8 @@ use std::ptr;
 
 use ndarray::{Array, Array1, Array2, ArrayD, ArrayView, ArrayView1};
 
-use crate::hl::plist::dataset_xfer::DatasetTransfer;
+use crate::hl::plist::dataset_transfer::DatasetTransfer;
+use crate::internal_prelude::*;
 use crate::sys::h5a::{H5Aget_space, H5Aget_storage_size, H5Aget_type, H5Aread, H5Awrite};
 use crate::sys::h5d::{H5Dget_space, H5Dget_storage_size, H5Dget_type, H5Dread, H5Dwrite};
 use crate::sys::h5p::H5Pcreate;
@@ -19,8 +20,6 @@ use crate::sys::h5t::{
     H5T_class_t, H5Tdetect_class, H5Tget_class, H5Tget_member_type, H5Tget_nmembers, H5Tget_size,
     H5Tget_super, H5Tis_variable_str,
 };
-
-use crate::internal_prelude::*;
 
 /// Classification of how a dataset slice transfer should proceed with respect to empty
 /// selections and collective MPI-I/O participation.
@@ -252,6 +251,21 @@ impl<'a> Reader<'a> {
     /// Any conversions (including hard/soft) are allowed by default.
     pub fn new(obj: &'a Container) -> Self {
         Self { obj, conv: Conversion::Soft, dxpl: None }
+    }
+
+    /// Reads datasets with the given transfer properties, e.g. a collective MPI-IO transfer.
+    /// Attributes are read without them, as HDF5 takes none for an attribute.
+    ///
+    /// With a transfer property list set, a read of an empty selection still calls into HDF5
+    /// (selecting nothing), since a collective transfer needs every rank to take part. Errors
+    /// before that call (e.g. an invalid selection) are not shared between ranks: a rank failing
+    /// there leaves the others waiting in the collective call.
+    ///
+    /// This is the upstream spelling of [`dxpl`](Self::dxpl); a read never records the transfer
+    /// status on the caller's list, because the vlen allocator is installed on an internal copy.
+    pub fn transfer(mut self, plist: &DatasetTransfer) -> Self {
+        self.dxpl = Some(plist.clone());
+        self
     }
 
     /// Set maximum allowed conversion level.
@@ -599,6 +613,9 @@ pub struct Writer<'a> {
     obj: &'a Container,
     conv: Conversion,
     dxpl: Option<DatasetTransfer>,
+    /// Set by [`Writer::transfer`]: pass the caller's list to `H5Dwrite` unchanged so HDF5 records
+    /// how the transfer was done on it. [`Writer::dxpl`] keeps the list unmodified instead.
+    xfer_direct: bool,
 }
 
 impl<'a> Writer<'a> {
@@ -606,7 +623,27 @@ impl<'a> Writer<'a> {
     ///
     /// Any conversions (including hard/soft) are allowed by default.
     pub fn new(obj: &'a Container) -> Self {
-        Self { obj, conv: Conversion::Soft, dxpl: None }
+        Self { obj, conv: Conversion::Soft, dxpl: None, xfer_direct: false }
+    }
+
+    /// Write datasets with the given transfer properties, e.g. a collective MPI-IO transfer, which
+    /// parallel HDF5 requires for writing a filtered (e.g. compressed) dataset from more than one
+    /// rank. Attributes are written without them, as HDF5 takes none for an attribute. HDF5
+    /// records how each write was done on the given list.
+    ///
+    /// With a transfer property list set, a write of an empty selection still calls into HDF5
+    /// (selecting nothing), since a collective transfer needs every rank to take part. Errors
+    /// before that call (e.g. an invalid selection) are not shared between ranks: a rank failing
+    /// there leaves the others waiting in the collective call.
+    ///
+    /// Unlike [`dxpl`](Self::dxpl), this passes the caller's list to `H5Dwrite` unchanged so that
+    /// [`DatasetTransfer::actual_io_mode`] and [`DatasetTransfer::no_collective_cause`] report how
+    /// the transfer was done (the upstream behaviour). `dxpl` copies the list instead and leaves
+    /// the caller's copy untouched.
+    pub fn transfer(mut self, plist: &DatasetTransfer) -> Self {
+        self.dxpl = Some(plist.clone());
+        self.xfer_direct = true;
+        self
     }
 
     /// Set maximum allowed conversion level.
@@ -632,9 +669,13 @@ impl<'a> Writer<'a> {
         self
     }
 
-    fn prepare_write_dxpl(&self) -> Result<Option<PropertyList>> {
+    fn prepare_write_dxpl(&self) -> Result<Option<DatasetTransfer>> {
         match self.dxpl {
-            Some(ref user_dxpl) => Ok(Some(user_dxpl.deref().copy()?)),
+            // `transfer`: the handle is shared, so HDF5 records the transfer status on the
+            // caller's list, which is what `actual_io_mode` / `no_collective_cause` read.
+            Some(ref user_dxpl) if self.xfer_direct => Ok(Some(user_dxpl.clone())),
+            // `dxpl`: deep-copy so HDF5's internal status updates leave the caller's list alone.
+            Some(ref user_dxpl) => Ok(Some(user_dxpl.copy()?)),
             None => Ok(None),
         }
     }
