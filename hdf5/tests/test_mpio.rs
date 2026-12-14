@@ -190,7 +190,7 @@ fn test_subprocess_init_disables_hdf5_atexit() {
 #[cfg(feature = "mpio")]
 mod parallel_mpio {
     use super::*;
-    use hdf5::dataset::{DatasetTransfer, MpioTransferMode};
+    use hdf5::dataset::{DatasetTransfer, MpioActualTransferMode, MpioTransferMode};
     use hdf5::file::{FileAccess, FileDriver};
     use hdf5::{File, MpiFamily, OpenMode, RawMpiComm, RawMpiInfo, Selection};
     use libloading::Library;
@@ -616,12 +616,84 @@ mod parallel_mpio {
         assert_eq!(dxpl_coll, dxpl_coll_snap);
         assert_eq!(dxpl_coll.mpio_xfer_mode().unwrap(), MpioTransferMode::Collective);
 
+        // 6. transfer() shares the caller's list with HDF5, which records how the transfer was
+        //    done; dxpl() (checked above) copies the list and leaves the caller's list untouched.
+        let dxpl_direct = DatasetTransfer::build().collective().finish().unwrap();
+        ds_chunked
+            .as_writer()
+            .transfer(&dxpl_direct)
+            .write_slice_raw(&local_chunk, rank * 4..(rank + 1) * 4)
+            .unwrap();
+        // The exact mode (ChunkCollective vs ChunkIndependent) depends on how many ranks own
+        // each chunk; either way HDF5 must have recorded something on the caller's list.
+        assert_ne!(
+            dxpl_direct.actual_io_mode().unwrap(),
+            MpioActualTransferMode::NoCollective,
+            "HDF5 must record the collective chunked transfer on the caller's list"
+        );
+
+        // A later dxpl() clears the direct flag: the list passed to dxpl() stays unmodified.
+        let dxpl_after = DatasetTransfer::build().independent().finish().unwrap();
+        let dxpl_after_snap = dxpl_after.copy().unwrap();
+        ds_indep
+            .as_writer()
+            .transfer(&dxpl_direct)
+            .dxpl(&dxpl_after)
+            .write_slice_raw(&row_data, s![rank..rank + 1, ..])
+            .unwrap();
+        assert_eq!(dxpl_after, dxpl_after_snap);
+
+        // An empty selection still takes part, which shows up in the transfer status too.
+        let dxpl_empty = DatasetTransfer::build().collective().finish().unwrap();
+        ds_chunked
+            .as_writer()
+            .transfer(&dxpl_empty)
+            .write_slice_raw::<i32, _>(&[], rank * 4..rank * 4)
+            .unwrap();
+        assert!(
+            dxpl_empty.actual_io_mode().unwrap() != MpioActualTransferMode::NoCollective
+                || !dxpl_empty.no_collective_cause().unwrap().local.is_empty(),
+            "an empty collective write must be recorded on the transfer list"
+        );
+
+        // 7. A contiguous collective write reports ContiguousCollective, an independent one
+        //    NoCollective, and a fresh list neither.
+        assert_eq!(
+            DatasetTransfer::try_new().unwrap().actual_io_mode().unwrap(),
+            MpioActualTransferMode::NoCollective
+        );
+        let ds_contig =
+            file.new_dataset::<f64>().shape(size * 8).create("contig_collective").unwrap();
+        let contig_data: Vec<f64> = (0..8).map(|j| (rank * 8 + j) as f64).collect();
+        let dxpl_contig = DatasetTransfer::build().collective().finish().unwrap();
+        ds_contig
+            .as_writer()
+            .transfer(&dxpl_contig)
+            .write_slice_raw(&contig_data, rank * 8..(rank + 1) * 8)
+            .unwrap();
+        assert_eq!(
+            dxpl_contig.actual_io_mode().unwrap(),
+            MpioActualTransferMode::ContiguousCollective
+        );
+
+        let dxpl_indep_direct = DatasetTransfer::build().independent().finish().unwrap();
+        ds_indep
+            .as_writer()
+            .transfer(&dxpl_indep_direct)
+            .write_slice_raw(&row_data, s![rank..rank + 1, ..])
+            .unwrap();
+        assert_eq!(
+            dxpl_indep_direct.actual_io_mode().unwrap(),
+            MpioActualTransferMode::NoCollective
+        );
+
         // Drop all derived handles before collective file close!
         drop(ds_hyper);
         drop(ds_pts);
         drop(ds_indep);
         drop(ds_zero);
         drop(ds_chunked);
+        drop(ds_contig);
         file.close().unwrap();
 
         // Same-process coexistence: barrier, then reopen via serial SEC2 FAPL on rank 0 and verify!

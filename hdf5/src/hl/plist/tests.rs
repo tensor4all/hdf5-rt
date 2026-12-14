@@ -1,4 +1,4 @@
-use crate::hl::plist::dataset_xfer::{DatasetTransfer, MpioTransferMode};
+use crate::hl::plist::dataset_transfer::{DatasetTransfer, MpioTransferMode};
 use crate::hl::plist::file_access::{verify_mpio_driver_id, FileAccess};
 use crate::sys::h5p::H5Pcreate;
 
