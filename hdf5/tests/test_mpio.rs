@@ -624,7 +624,24 @@ mod parallel_mpio {
             .transfer(&dxpl_direct)
             .write_slice_raw(&local_chunk, rank * 4..(rank + 1) * 4)
             .unwrap();
-        assert_eq!(dxpl_direct.actual_io_mode().unwrap(), MpioActualTransferMode::ChunkCollective);
+        // The exact mode (ChunkCollective vs ChunkIndependent) depends on how many ranks own
+        // each chunk; either way HDF5 must have recorded something on the caller's list.
+        assert_ne!(
+            dxpl_direct.actual_io_mode().unwrap(),
+            MpioActualTransferMode::NoCollective,
+            "HDF5 must record the collective chunked transfer on the caller's list"
+        );
+
+        // A later dxpl() clears the direct flag: the list passed to dxpl() stays unmodified.
+        let dxpl_after = DatasetTransfer::build().independent().finish().unwrap();
+        let dxpl_after_snap = dxpl_after.copy().unwrap();
+        ds_indep
+            .as_writer()
+            .transfer(&dxpl_direct)
+            .dxpl(&dxpl_after)
+            .write_slice_raw(&row_data, s![rank..rank + 1, ..])
+            .unwrap();
+        assert_eq!(dxpl_after, dxpl_after_snap);
 
         // An empty selection still takes part, which shows up in the transfer status too.
         let dxpl_empty = DatasetTransfer::build().collective().finish().unwrap();

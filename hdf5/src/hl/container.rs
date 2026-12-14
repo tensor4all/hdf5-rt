@@ -256,8 +256,8 @@ impl<'a> Reader<'a> {
     /// Reads datasets with the given transfer properties, e.g. a collective MPI-IO transfer.
     /// Attributes are read without them, as HDF5 takes none for an attribute.
     ///
-    /// With a transfer property list set, a read of an empty selection still calls into HDF5
-    /// (selecting nothing), since a collective transfer needs every rank to take part. Errors
+    /// A read of an empty selection still calls into HDF5 (selecting nothing), whether or not a
+    /// transfer list is set, since a collective transfer needs every rank to take part. Errors
     /// before that call (e.g. an invalid selection) are not shared between ranks: a rank failing
     /// there leaves the others waiting in the collective call.
     ///
@@ -631,8 +631,8 @@ impl<'a> Writer<'a> {
     /// rank. Attributes are written without them, as HDF5 takes none for an attribute. HDF5
     /// records how each write was done on the given list.
     ///
-    /// With a transfer property list set, a write of an empty selection still calls into HDF5
-    /// (selecting nothing), since a collective transfer needs every rank to take part. Errors
+    /// A write of an empty selection still calls into HDF5 (selecting nothing), whether or not a
+    /// transfer list is set, since a collective transfer needs every rank to take part. Errors
     /// before that call (e.g. an invalid selection) are not shared between ranks: a rank failing
     /// there leaves the others waiting in the collective call.
     ///
@@ -666,6 +666,8 @@ impl<'a> Writer<'a> {
     /// property list.
     pub fn dxpl(mut self, dxpl: &DatasetTransfer) -> Self {
         self.dxpl = Some(dxpl.clone());
+        // clear the flag in case `transfer` was called earlier on the same writer
+        self.xfer_direct = false;
         self
     }
 
