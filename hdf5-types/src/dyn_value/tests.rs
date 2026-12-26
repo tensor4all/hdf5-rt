@@ -137,7 +137,7 @@ fn big_struct_1() -> BigStruct {
     BigStruct {
         ints: (-10, 20, -30, 40),
         uints: (30, 40, 50, 60),
-        floats: (-3.14, 2.71),
+        floats: (-std::f32::consts::PI, 2.71),
         data: Data {
             points: VarLenArray::from_slice(
                 [
@@ -209,7 +209,7 @@ fn test_dyn_value_display() {
         "\
          {ints: {2: -30, 1: 20, 0: -10, 3: 40}, \
          uints: {2: 50, 1: 40, 0: 30, 3: 60}, \
-         floats: {0: -3.14, 1: 2.71}, \
+         floats: {0: -3.1415927, 1: 2.71}, \
          data: {points: [{coords: [-1.0, 2.0], color: Red, nice: true}, \
          {coords: [0.1, 0.0], color: Green, nice: false}, \
          {coords: [10.0, 0.0], color: Blue, nice: true}], \
@@ -232,7 +232,7 @@ fn test_dyn_value_display() {
             3: 60,
         },
         floats: {
-            0: -3.14,
+            0: -3.1415927,
             1: 2.71,
         },
         data: {

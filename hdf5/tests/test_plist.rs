@@ -72,17 +72,16 @@ macro_rules! check_matches {
 }
 
 type FC = FileCreate;
-type FCB = FileCreateBuilder;
+type Fcb = FileCreateBuilder;
 
 #[test]
 fn test_fcpl_common() -> hdf5::Result<()> {
-    test_pl_common!(FC, PropertyListClass::FileCreate, |b: &mut FCB| b.userblock(2048).finish());
+    test_pl_common!(FC, PropertyListClass::FileCreate, |b: &mut Fcb| b.userblock(2048).finish());
     Ok(())
 }
 
 #[test]
 fn test_fcpl_sizes() -> hdf5::Result<()> {
-    use hdf5::sys::h5::hsize_t;
     let fcpl = FileCreate::try_new()?;
     assert_eq!(fcpl.sizes().sizeof_addr, Sizeof::Bytes8);
     assert_eq!(fcpl.sizes().sizeof_size, Sizeof::Bytes8);
@@ -138,8 +137,8 @@ fn test_fcpl_set_shared_mesg_indexes() -> hdf5::Result<()> {
 
 #[test]
 fn test_fcpl_obj_track_times() -> hdf5::Result<()> {
-    assert_eq!(FC::try_new()?.get_obj_track_times()?, true);
-    assert_eq!(FC::try_new()?.obj_track_times(), true);
+    assert!(FC::try_new()?.get_obj_track_times()?);
+    assert!(FC::try_new()?.obj_track_times());
     test_pl!(FC, obj_track_times: true);
     test_pl!(FC, obj_track_times: false);
     Ok(())
@@ -149,12 +148,12 @@ fn test_fcpl_obj_track_times() -> hdf5::Result<()> {
 fn test_fcpl_attr_phase_change() -> hdf5::Result<()> {
     assert_eq!(FC::try_new()?.get_attr_phase_change()?, AttrPhaseChange::default());
     assert_eq!(FC::try_new()?.attr_phase_change(), AttrPhaseChange::default());
-    let pl = FCB::new().attr_phase_change(34, 21).finish()?;
+    let pl = Fcb::new().attr_phase_change(34, 21).finish()?;
     let expected = AttrPhaseChange { max_compact: 34, min_dense: 21 };
     assert_eq!(pl.get_attr_phase_change()?, expected);
     assert_eq!(pl.attr_phase_change(), expected);
-    assert_eq!(FCB::from_plist(&pl)?.finish()?.get_attr_phase_change()?, expected);
-    assert!(FCB::new().attr_phase_change(12, 34).finish().is_err());
+    assert_eq!(Fcb::from_plist(&pl)?.finish()?.get_attr_phase_change()?, expected);
+    assert!(Fcb::new().attr_phase_change(12, 34).finish().is_err());
     Ok(())
 }
 
@@ -195,11 +194,11 @@ fn test_fcpl_set_file_space_strategy() -> hdf5::Result<()> {
 }
 
 type FA = FileAccess;
-type FAB = FileAccessBuilder;
+type Fab = FileAccessBuilder;
 
 #[test]
 fn test_fapl_common() -> hdf5::Result<()> {
-    test_pl_common!(FA, PropertyListClass::FileAccess, |b: &mut FAB| b.sieve_buf_size(8).finish());
+    test_pl_common!(FA, PropertyListClass::FileAccess, |b: &mut Fab| b.sieve_buf_size(8).finish());
     Ok(())
 }
 
@@ -239,7 +238,7 @@ fn test_fapl_driver_core() -> hdf5::Result<()> {
     b.core();
     let d = check_matches!(b.finish()?.get_driver()?, d, FileDriver::Core(d));
     assert_eq!(d.increment, 1024 * 1024);
-    assert_eq!(d.filebacked, false);
+    assert!(!d.filebacked);
     #[cfg(feature = "1.8.13")]
     assert_eq!(d.write_tracking, 0);
 
@@ -248,19 +247,19 @@ fn test_fapl_driver_core() -> hdf5::Result<()> {
     b.write_tracking(456);
     let d = check_matches!(b.finish()?.get_driver()?, d, FileDriver::Core(d));
     assert_eq!(d.increment, 123);
-    assert_eq!(d.filebacked, true);
+    assert!(d.filebacked);
     #[cfg(feature = "1.8.13")]
     assert_eq!(d.write_tracking, 456);
 
     b.core_filebacked(false);
     let d = check_matches!(b.finish()?.get_driver()?, d, FileDriver::Core(d));
     assert_eq!(d.increment, CoreDriver::default().increment);
-    assert_eq!(d.filebacked, false);
+    assert!(!d.filebacked);
 
     b.core_filebacked(true);
     let d = check_matches!(b.finish()?.get_driver()?, d, FileDriver::Core(d));
     assert_eq!(d.increment, CoreDriver::default().increment);
-    assert_eq!(d.filebacked, true);
+    assert!(d.filebacked);
 
     Ok(())
 }
@@ -306,7 +305,7 @@ fn test_fapl_driver_multi() -> hdf5::Result<()> {
     let d = check_matches!(b.finish()?.get_driver()?, d, FileDriver::Multi(d));
     assert_eq!(d.files, files);
     assert_eq!(d.layout, layout);
-    assert_eq!(d.relax, true);
+    assert!(d.relax);
 
     Ok(())
 }
@@ -438,12 +437,12 @@ fn test_fapl_set_mdc_config() -> hdf5::Result<()> {
         evictions_enabled: true,
         set_initial_size: true,
         initial_size: 1 << 22,
-        min_clean_fraction: 0.30000001192092890,
+        min_clean_fraction: 0.3000000119209289,
         max_size: 1 << 26,
         min_size: 1 << 21,
         epoch_length: 60_000,
         incr_mode: CacheIncreaseMode::Threshold,
-        lower_hr_threshold: 0.8999999761581420,
+        lower_hr_threshold: 0.899999976158142,
         increment: 3.0,
         apply_max_increment: true,
         max_increment: 1 << 23,
@@ -451,13 +450,13 @@ fn test_fapl_set_mdc_config() -> hdf5::Result<()> {
         flash_multiple: 2.0,
         flash_threshold: 0.5,
         decr_mode: CacheDecreaseMode::AgeOutWithThreshold,
-        upper_hr_threshold: 0.9990000128746030,
-        decrement: 0.8999999761581420,
+        upper_hr_threshold: 0.999000012874603,
+        decrement: 0.899999976158142,
         apply_max_decrement: true,
         max_decrement: 1 << 21,
         epochs_before_eviction: 4,
         apply_empty_reserve: true,
-        empty_reserve: 0.10000000149011610,
+        empty_reserve: 0.1000000014901161,
         dirty_bytes_threshold: 1 << 19,
         metadata_write_strategy: MetadataWriteStrategy::Distributed,
     };
@@ -470,7 +469,7 @@ fn test_fapl_set_mdc_config() -> hdf5::Result<()> {
         evictions_enabled: false,
         set_initial_size: false,
         initial_size: 1 << 23,
-        min_clean_fraction: 0.30000001192092899,
+        min_clean_fraction: 0.300000011920929,
         max_size: 1 << 27,
         min_size: 1 << 22,
         epoch_length: 70_000,
@@ -489,7 +488,7 @@ fn test_fapl_set_mdc_config() -> hdf5::Result<()> {
         max_decrement: 1 << 22,
         epochs_before_eviction: 5,
         apply_empty_reserve: false,
-        empty_reserve: 0.10000000149011699,
+        empty_reserve: 0.100000001490117,
         dirty_bytes_threshold: 1 << 20,
         metadata_write_strategy: MetadataWriteStrategy::ProcessZeroOnly,
     };
@@ -549,7 +548,7 @@ fn test_fapl_set_libver_bounds() -> hdf5::Result<()> {
     test_pl!(FA, libver_bounds: low = LibraryVersion::V18, high = LibraryVersion::V110);
     test_pl!(FA, libver_bounds: low = LibraryVersion::V110, high = LibraryVersion::V110);
     let make_lvb = |lv| LibVerBounds { low: lv, high: LibraryVersion::latest() };
-    let mut b = FAB::new();
+    let mut b = Fab::new();
     b.libver_earliest();
     assert_eq!(b.finish()?.libver_bounds(), make_lvb(LibraryVersion::Earliest));
     assert_eq!(b.finish()?.libver(), LibraryVersion::Earliest);
@@ -591,11 +590,11 @@ fn test_fapl_set_mdc_image_config() -> hdf5::Result<()> {
 }
 
 type DA = DatasetAccess;
-type DAB = DatasetAccessBuilder;
+type Dab = DatasetAccessBuilder;
 
 #[test]
 fn test_dapl_common() -> hdf5::Result<()> {
-    test_pl_common!(DA, PropertyListClass::DatasetAccess, |b: &mut DAB| b
+    test_pl_common!(DA, PropertyListClass::DatasetAccess, |b: &mut Dab| b
         .chunk_cache(100, 200, 0.5)
         .finish());
     Ok(())
@@ -645,11 +644,11 @@ fn test_dapl_set_virtual_printf_gap() -> hdf5::Result<()> {
 }
 
 type GC = GroupCreate;
-type GCB = GroupCreateBuilder;
+type Gcb = GroupCreateBuilder;
 
 #[test]
 fn test_gcpl_common() -> hdf5::Result<()> {
-    test_pl_common!(GC, PropertyListClass::GroupCreate, |b: &mut GCB| b
+    test_pl_common!(GC, PropertyListClass::GroupCreate, |b: &mut Gcb| b
         .obj_track_times(false)
         .finish());
     Ok(())
@@ -663,7 +662,7 @@ fn test_gcpl_filters() -> hdf5::Result<()> {
     assert!(pl.all_filters_avail());
 
     let mut expected = vec![Filter::fletcher32()];
-    let mut b = GCB::new();
+    let mut b = Gcb::new();
     if hdf5::filters::deflate_available() {
         expected.insert(0, Filter::deflate(7));
         b.deflate(7);
@@ -673,32 +672,31 @@ fn test_gcpl_filters() -> hdf5::Result<()> {
     assert_eq!(pl.filters(), expected);
     assert!(pl.has_filters());
     assert!(pl.all_filters_avail());
-    assert_eq!(GCB::from_plist(&pl)?.finish()?.get_filters()?, expected);
-    assert_eq!(GCB::from_plist(&pl)?.clear_filters().finish()?.get_filters()?, vec![]);
+    assert_eq!(Gcb::from_plist(&pl)?.finish()?.get_filters()?, expected);
+    assert_eq!(Gcb::from_plist(&pl)?.clear_filters().finish()?.get_filters()?, vec![]);
 
-    let pl = GCB::new().set_filters(&expected).finish()?;
+    let pl = Gcb::new().set_filters(&expected).finish()?;
     assert_eq!(pl.filters(), expected);
 
     // HDF5 tries to load a plugin for an unregistered filter in H5Pset_filter, which
     // fails on some versions, so add a built-in filter by its identifier
-    let pl = GCB::new().add_filter(Filter::fletcher32().id(), &[]).finish()?;
+    let pl = Gcb::new().add_filter(Filter::fletcher32().id(), &[]).finish()?;
     assert_eq!(pl.filters(), vec![Filter::fletcher32()]);
 
     // Shuffle only applies to datasets
-    assert!(GCB::new().set_filters(&[Filter::shuffle()]).finish().is_err());
+    assert!(Gcb::new().set_filters(&[Filter::shuffle()]).finish().is_err());
     Ok(())
 }
 
 #[test]
 fn test_gcpl_obj_track_times() -> hdf5::Result<()> {
-    assert_eq!(GC::try_new()?.get_obj_track_times()?, true);
-    assert_eq!(GC::try_new()?.obj_track_times(), true);
+    assert!(GC::try_new()?.get_obj_track_times()?);
+    assert!(GC::try_new()?.obj_track_times());
     test_pl!(GC, obj_track_times: true);
     test_pl!(GC, obj_track_times: false);
-    assert_eq!(
-        GCB::from_plist(&GCB::new().obj_track_times(false).finish()?)?.finish()?.obj_track_times(),
-        false
-    );
+    assert!(!Gcb::from_plist(&Gcb::new().obj_track_times(false).finish()?)?
+        .finish()?
+        .obj_track_times());
     Ok(())
 }
 
@@ -706,12 +704,12 @@ fn test_gcpl_obj_track_times() -> hdf5::Result<()> {
 fn test_gcpl_attr_phase_change() -> hdf5::Result<()> {
     assert_eq!(GC::try_new()?.get_attr_phase_change()?, AttrPhaseChange::default());
     assert_eq!(GC::try_new()?.attr_phase_change(), AttrPhaseChange::default());
-    let pl = GCB::new().attr_phase_change(34, 21).finish()?;
+    let pl = Gcb::new().attr_phase_change(34, 21).finish()?;
     let expected = AttrPhaseChange { max_compact: 34, min_dense: 21 };
     assert_eq!(pl.get_attr_phase_change()?, expected);
     assert_eq!(pl.attr_phase_change(), expected);
-    assert_eq!(GCB::from_plist(&pl)?.finish()?.get_attr_phase_change()?, expected);
-    let err = GCB::new().attr_phase_change(12, 34).finish().unwrap_err();
+    assert_eq!(Gcb::from_plist(&pl)?.finish()?.get_attr_phase_change()?, expected);
+    let err = Gcb::new().attr_phase_change(12, 34).finish().unwrap_err();
     assert!(err.contains_major(MajorErrorCode::Args), "{err:?}");
     assert!(err.contains_minor(MinorErrorCode::BadRange), "{err:?}");
     Ok(())
@@ -722,12 +720,12 @@ fn test_gcpl_link_phase_change() -> hdf5::Result<()> {
     assert_eq!(GC::try_new()?.get_link_phase_change()?, LinkPhaseChange::default());
     assert_eq!(GC::try_new()?.link_phase_change(), LinkPhaseChange::default());
     let expected = LinkPhaseChange { max_compact: 34, min_dense: 21 };
-    let pl = GCB::new().link_phase_change(expected).finish()?;
+    let pl = Gcb::new().link_phase_change(expected).finish()?;
     assert_eq!(pl.get_link_phase_change()?, expected);
     assert_eq!(pl.link_phase_change(), expected);
-    assert_eq!(GCB::from_plist(&pl)?.finish()?.get_link_phase_change()?, expected);
+    assert_eq!(Gcb::from_plist(&pl)?.finish()?.get_link_phase_change()?, expected);
     let invalid = LinkPhaseChange { max_compact: 12, min_dense: 34 };
-    let err = GCB::new().link_phase_change(invalid).finish().unwrap_err();
+    let err = Gcb::new().link_phase_change(invalid).finish().unwrap_err();
     assert!(err.contains_major(MajorErrorCode::Args), "{err:?}");
     assert!(err.contains_minor(MinorErrorCode::BadRange), "{err:?}");
     Ok(())
@@ -740,7 +738,7 @@ fn test_gcpl_attr_creation_order() -> hdf5::Result<()> {
     test_pl!(GC, attr_creation_order: AttrCreationOrder::Tracked);
     test_pl!(GC, attr_creation_order: AttrCreationOrder::Indexed);
     assert_eq!(
-        GCB::from_plist(&GCB::new().attr_creation_order(AttrCreationOrder::Indexed).finish()?)?
+        Gcb::from_plist(&Gcb::new().attr_creation_order(AttrCreationOrder::Indexed).finish()?)?
             .finish()?
             .attr_creation_order(),
         AttrCreationOrder::Indexed
@@ -755,7 +753,7 @@ fn test_gcpl_link_creation_order() -> hdf5::Result<()> {
     test_pl!(GC, link_creation_order: LinkCreationOrder::Tracked);
     test_pl!(GC, link_creation_order: LinkCreationOrder::Indexed);
     assert_eq!(
-        GCB::from_plist(&GCB::new().link_creation_order(LinkCreationOrder::Indexed).finish()?)?
+        Gcb::from_plist(&Gcb::new().link_creation_order(LinkCreationOrder::Indexed).finish()?)?
             .finish()?
             .link_creation_order(),
         LinkCreationOrder::Indexed
@@ -764,13 +762,13 @@ fn test_gcpl_link_creation_order() -> hdf5::Result<()> {
 }
 
 type DX = DatasetTransfer;
-type DXB = DatasetTransferBuilder;
+type Dxb = DatasetTransferBuilder;
 
 #[test]
 fn test_dxpl_default() -> hdf5::Result<()> {
     let pl = DX::try_new()?;
     assert_eq!(pl.class()?, PropertyListClass::DataTransfer);
-    assert_eq!(DXB::from_plist(&pl)?.finish()?, pl);
+    assert_eq!(Dxb::from_plist(&pl)?.finish()?, pl);
     assert_eq!(pl.copy()?, pl);
     Ok(())
 }
@@ -809,18 +807,18 @@ fn test_dxpl_set_mpio() -> hdf5::Result<()> {
     let mut b = DX::build();
     b.mpio(MpioTransferMode::Collective);
     assert_eq!(b.finish()?.get_mpio()?, MpioTransferMode::Collective);
-    assert_eq!(DXB::from_plist(&b.finish()?)?.finish()?.mpio(), MpioTransferMode::Collective);
+    assert_eq!(Dxb::from_plist(&b.finish()?)?.finish()?.mpio(), MpioTransferMode::Collective);
     b.mpio(MpioTransferMode::Independent);
     assert_eq!(b.finish()?.mpio(), MpioTransferMode::Independent);
     Ok(())
 }
 
 type DC = DatasetCreate;
-type DCB = DatasetCreateBuilder;
+type Dcb = DatasetCreateBuilder;
 
 #[test]
 fn test_dcpl_common() -> hdf5::Result<()> {
-    test_pl_common!(DC, PropertyListClass::DatasetCreate, |b: &mut DCB| b
+    test_pl_common!(DC, PropertyListClass::DatasetCreate, |b: &mut Dcb| b
         .layout(Layout::Compact)
         .finish());
     Ok(())
@@ -829,19 +827,19 @@ fn test_dcpl_common() -> hdf5::Result<()> {
 #[test]
 fn test_dcpl_set_chunk() -> hdf5::Result<()> {
     assert!(DC::try_new()?.get_chunk()?.is_none());
-    assert_eq!(DCB::new().chunk(&[3, 7]).finish()?.get_chunk()?, Some(vec![3, 7]));
-    assert_eq!(DCB::new().chunk((3, 7)).finish()?.chunk(), Some(vec![3, 7]));
-    let mut b = DCB::new().chunk([3, 7]).clone();
+    assert_eq!(Dcb::new().chunk([3, 7]).finish()?.get_chunk()?, Some(vec![3, 7]));
+    assert_eq!(Dcb::new().chunk((3, 7)).finish()?.chunk(), Some(vec![3, 7]));
+    let mut b = Dcb::new().chunk([3, 7]).clone();
     assert_eq!(b.layout(Layout::Contiguous).finish()?.layout(), Layout::Chunked);
     assert_eq!(b.layout(Layout::Compact).finish()?.layout(), Layout::Chunked);
     #[cfg(feature = "1.10.0")]
     assert_eq!(b.layout(Layout::Virtual).finish()?.layout(), Layout::Chunked);
     assert!(b.no_chunk().finish()?.chunk().is_none());
-    assert!(DCB::new().layout(Layout::Contiguous).finish()?.get_chunk()?.is_none());
-    assert!(DCB::new().layout(Layout::Compact).finish()?.get_chunk()?.is_none());
+    assert!(Dcb::new().layout(Layout::Contiguous).finish()?.get_chunk()?.is_none());
+    assert!(Dcb::new().layout(Layout::Compact).finish()?.get_chunk()?.is_none());
     #[cfg(feature = "1.10.0")]
-    assert!(DCB::new().layout(Layout::Virtual).finish()?.get_chunk()?.is_none());
-    assert_eq!(DCB::new().layout(Layout::Chunked).finish()?.get_chunk()?, Some(vec![]));
+    assert!(Dcb::new().layout(Layout::Virtual).finish()?.get_chunk()?.is_none());
+    assert_eq!(Dcb::new().layout(Layout::Chunked).finish()?.get_chunk()?, Some(vec![]));
     Ok(())
 }
 
@@ -860,7 +858,7 @@ fn test_dcpl_set_layout() -> hdf5::Result<()> {
 #[test]
 fn test_dcpl_set_chunk_opts() -> hdf5::Result<()> {
     assert!(DC::try_new()?.get_chunk_opts()?.is_none());
-    let mut b = DCB::new();
+    let mut b = Dcb::new();
     assert!(b.layout(Layout::Contiguous).finish()?.get_chunk_opts()?.is_none());
     assert!(b.layout(Layout::Compact).finish()?.get_chunk_opts()?.is_none());
     #[cfg(feature = "1.10.0")]
@@ -877,7 +875,7 @@ fn test_dcpl_set_chunk_opts() -> hdf5::Result<()> {
 #[test]
 fn test_dcpl_set_alloc_time() -> hdf5::Result<()> {
     check_matches!(DC::try_new()?.get_alloc_time()?, (), AllocTime::Late);
-    let mut b = DCB::new();
+    let mut b = Dcb::new();
     b.alloc_time(None);
     b.layout(Layout::Contiguous);
     check_matches!(b.finish()?.get_alloc_time()?, (), AllocTime::Late);
@@ -917,7 +915,7 @@ fn test_dcpl_fill_value() -> hdf5::Result<()> {
     assert_eq!(DC::try_new()?.get_fill_value_as::<f64>()?, Some(0.0));
     assert_eq!(DC::try_new()?.fill_value_as::<bool>(), Some(false));
 
-    let mut b = DCB::new();
+    let mut b = Dcb::new();
     b.fill_value(1.23);
     let pl = b.finish()?;
     assert_eq!(pl.fill_value_defined(), FillValue::UserDefined);
@@ -933,7 +931,7 @@ fn test_dcpl_fill_value() -> hdf5::Result<()> {
 #[test]
 fn test_dcpl_external() -> hdf5::Result<()> {
     assert_eq!(DC::try_new()?.get_external()?, vec![]);
-    let pl = DCB::new()
+    let pl = Dcb::new()
         .external("bar", 0, 1)
         .external("baz", 34, 100)
         .external("foo", 12, 0)
@@ -945,8 +943,8 @@ fn test_dcpl_external() -> hdf5::Result<()> {
     ];
     assert_eq!(pl.get_external()?, expected);
     assert_eq!(pl.external(), expected);
-    assert_eq!(DCB::from_plist(&pl)?.finish()?.get_external()?, expected);
-    assert!(DCB::new().external("a", 1, 0).external("b", 1, 2).finish().is_err());
+    assert_eq!(Dcb::from_plist(&pl)?.finish()?.get_external()?, expected);
+    assert!(Dcb::new().external("a", 1, 0).external("b", 1, 2).finish().is_err());
     Ok(())
 }
 
@@ -958,7 +956,7 @@ fn test_dcpl_external_offset_beyond_32_bits() -> hdf5::Result<()> {
     assert_eq!(std::mem::size_of::<hdf5::sys::h5::HDoff_t>(), 8);
     // Fails if HDoff_t is narrower than the linked HDF5's, e.g. 32-bit on Windows with HDF5 2.x
     let offset = 1 << 33;
-    let pl = DCB::new().external("foo", offset, 1).finish()?;
+    let pl = Dcb::new().external("foo", offset, 1).finish()?;
     assert_eq!(pl.get_external()?[0].offset, offset);
     Ok(())
 }
@@ -973,11 +971,11 @@ fn test_dcpl_virtual_map() -> hdf5::Result<()> {
     assert!(pl.get_virtual_map().is_err());
     assert_eq!(pl.virtual_map(), vec![]);
 
-    let pl = DCB::new().layout(Layout::Virtual).finish()?;
+    let pl = Dcb::new().layout(Layout::Virtual).finish()?;
     assert_eq!(pl.get_virtual_map()?, vec![]);
     assert_eq!(pl.virtual_map(), vec![]);
 
-    let pl = DCB::new()
+    let pl = Dcb::new()
         .layout(Layout::Virtual)
         .virtual_map("foo", "bar", (3, 4..), (.., 1..), (10..=20, 10), (..3, 7..))
         .virtual_map("x", "y", 100, 96.., 12, Hyperslab::try_new(s![2..;3])?)
@@ -1004,9 +1002,9 @@ fn test_dcpl_virtual_map() -> hdf5::Result<()> {
     assert_eq!(pl.get_virtual_map()?, expected);
     assert_eq!(pl.virtual_map(), expected);
 
-    assert_eq!(DCB::from_plist(&pl)?.finish()?.get_virtual_map()?, expected);
+    assert_eq!(Dcb::from_plist(&pl)?.finish()?.get_virtual_map()?, expected);
 
-    let mut b = DCB::new()
+    let mut b = Dcb::new()
         .virtual_map("foo", "bar", (3, 4..), (.., 1..), (10..=20, 10), (..3, 7..))
         .clone();
 
@@ -1024,8 +1022,8 @@ fn test_dcpl_virtual_map() -> hdf5::Result<()> {
 
 #[test]
 fn test_dcpl_obj_track_times() -> hdf5::Result<()> {
-    assert_eq!(DC::try_new()?.get_obj_track_times()?, true);
-    assert_eq!(DC::try_new()?.obj_track_times(), true);
+    assert!(DC::try_new()?.get_obj_track_times()?);
+    assert!(DC::try_new()?.obj_track_times());
     test_pl!(DC, obj_track_times: true);
     test_pl!(DC, obj_track_times: false);
     Ok(())
@@ -1035,12 +1033,12 @@ fn test_dcpl_obj_track_times() -> hdf5::Result<()> {
 fn test_dcpl_attr_phase_change() -> hdf5::Result<()> {
     assert_eq!(DC::try_new()?.get_attr_phase_change()?, AttrPhaseChange::default());
     assert_eq!(DC::try_new()?.attr_phase_change(), AttrPhaseChange::default());
-    let pl = DCB::new().attr_phase_change(34, 21).finish()?;
+    let pl = Dcb::new().attr_phase_change(34, 21).finish()?;
     let expected = AttrPhaseChange { max_compact: 34, min_dense: 21 };
     assert_eq!(pl.get_attr_phase_change()?, expected);
     assert_eq!(pl.attr_phase_change(), expected);
-    assert_eq!(DCB::from_plist(&pl)?.finish()?.get_attr_phase_change()?, expected);
-    assert!(DCB::new().attr_phase_change(12, 34).finish().is_err());
+    assert_eq!(Dcb::from_plist(&pl)?.finish()?.get_attr_phase_change()?, expected);
+    assert!(Dcb::new().attr_phase_change(12, 34).finish().is_err());
     Ok(())
 }
 
@@ -1054,11 +1052,11 @@ fn test_dcpl_attr_creation_order() -> hdf5::Result<()> {
 }
 
 type AC = AttributeCreate;
-type ACB = AttributeCreateBuilder;
+type Acb = AttributeCreateBuilder;
 
 #[test]
 fn test_acpl_common() -> hdf5::Result<()> {
-    test_pl_common!(AC, PropertyListClass::AttributeCreate, |b: &mut ACB| b
+    test_pl_common!(AC, PropertyListClass::AttributeCreate, |b: &mut Acb| b
         .char_encoding(CharEncoding::Utf8)
         .finish());
     Ok(())
@@ -1068,24 +1066,24 @@ fn test_acpl_common() -> hdf5::Result<()> {
 fn test_acpl_char_encoding() -> hdf5::Result<()> {
     assert_eq!(AC::try_new()?.get_char_encoding()?, CharEncoding::Ascii);
     assert_eq!(
-        ACB::new().char_encoding(CharEncoding::Utf8).finish()?.get_char_encoding()?,
+        Acb::new().char_encoding(CharEncoding::Utf8).finish()?.get_char_encoding()?,
         CharEncoding::Utf8
     );
     assert_eq!(
-        ACB::new().char_encoding(CharEncoding::Utf8).finish()?.char_encoding(),
+        Acb::new().char_encoding(CharEncoding::Utf8).finish()?.char_encoding(),
         CharEncoding::Utf8
     );
-    let pl = ACB::new().char_encoding(CharEncoding::Utf8).finish()?;
-    assert_eq!(ACB::from_plist(&pl)?.finish()?.get_char_encoding()?, CharEncoding::Utf8);
+    let pl = Acb::new().char_encoding(CharEncoding::Utf8).finish()?;
+    assert_eq!(Acb::from_plist(&pl)?.finish()?.get_char_encoding()?, CharEncoding::Utf8);
     Ok(())
 }
 
 type LC = LinkCreate;
-type LCB = LinkCreateBuilder;
+type Lcb = LinkCreateBuilder;
 
 #[test]
 fn test_lcpl_common() -> hdf5::Result<()> {
-    test_pl_common!(LC, PropertyListClass::LinkCreate, |b: &mut LCB| b
+    test_pl_common!(LC, PropertyListClass::LinkCreate, |b: &mut Lcb| b
         .create_intermediate_group(true)
         .finish());
     Ok(())
@@ -1093,25 +1091,19 @@ fn test_lcpl_common() -> hdf5::Result<()> {
 
 #[test]
 fn test_lcpl_create_intermediate_group() -> hdf5::Result<()> {
-    assert_eq!(LC::try_new()?.get_create_intermediate_group()?, false);
-    assert_eq!(
-        LCB::new().create_intermediate_group(false).finish()?.get_create_intermediate_group()?,
-        false
-    );
-    assert_eq!(
-        LCB::new().create_intermediate_group(false).finish()?.create_intermediate_group(),
-        false
-    );
-    assert_eq!(
-        LCB::new().create_intermediate_group(true).finish()?.get_create_intermediate_group()?,
-        true
-    );
-    assert_eq!(
-        LCB::new().create_intermediate_group(true).finish()?.create_intermediate_group(),
-        true
-    );
-    let pl = LCB::new().create_intermediate_group(true).finish()?;
-    assert_eq!(LCB::from_plist(&pl)?.finish()?.get_create_intermediate_group()?, true);
+    assert!(!LC::try_new()?.get_create_intermediate_group()?);
+    assert!(!Lcb::new()
+        .create_intermediate_group(false)
+        .finish()?
+        .get_create_intermediate_group()?);
+    assert!(!Lcb::new().create_intermediate_group(false).finish()?.create_intermediate_group());
+    assert!(Lcb::new()
+        .create_intermediate_group(true)
+        .finish()?
+        .get_create_intermediate_group()?);
+    assert!(Lcb::new().create_intermediate_group(true).finish()?.create_intermediate_group());
+    let pl = Lcb::new().create_intermediate_group(true).finish()?;
+    assert!(Lcb::from_plist(&pl)?.finish()?.get_create_intermediate_group()?);
     Ok(())
 }
 
@@ -1120,23 +1112,23 @@ fn test_lcpl_char_encoding() -> hdf5::Result<()> {
     use hdf5::plist::link_create::CharEncoding;
     assert_eq!(LC::try_new()?.get_char_encoding()?, CharEncoding::Ascii);
     assert_eq!(
-        LCB::new().char_encoding(CharEncoding::Ascii).finish()?.get_char_encoding()?,
+        Lcb::new().char_encoding(CharEncoding::Ascii).finish()?.get_char_encoding()?,
         CharEncoding::Ascii
     );
     assert_eq!(
-        LCB::new().char_encoding(CharEncoding::Ascii).finish()?.char_encoding(),
+        Lcb::new().char_encoding(CharEncoding::Ascii).finish()?.char_encoding(),
         CharEncoding::Ascii
     );
     assert_eq!(
-        LCB::new().char_encoding(CharEncoding::Utf8).finish()?.get_char_encoding()?,
+        Lcb::new().char_encoding(CharEncoding::Utf8).finish()?.get_char_encoding()?,
         CharEncoding::Utf8
     );
     assert_eq!(
-        LCB::new().char_encoding(CharEncoding::Utf8).finish()?.char_encoding(),
+        Lcb::new().char_encoding(CharEncoding::Utf8).finish()?.char_encoding(),
         CharEncoding::Utf8
     );
-    let pl = LCB::new().char_encoding(CharEncoding::Utf8).finish()?;
-    assert_eq!(LCB::from_plist(&pl)?.finish()?.get_char_encoding()?, CharEncoding::Utf8);
+    let pl = Lcb::new().char_encoding(CharEncoding::Utf8).finish()?;
+    assert_eq!(Lcb::from_plist(&pl)?.finish()?.get_char_encoding()?, CharEncoding::Utf8);
     Ok(())
 }
 
