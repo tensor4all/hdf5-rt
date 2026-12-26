@@ -27,8 +27,19 @@ pub type herr_t = c_int;
 /// HDF5 boolean type (`_Bool` in C, 1 byte on all modern systems with `<stdbool.h>`)
 pub type hbool_t = u8;
 /// HDF5 size type (unsigned)
+///
+/// HDF5 defines this as `uint64_t`. Windows is LLP64, where `c_ulong` is only
+/// 32 bits even on 64-bit targets, so use fixed-width types there.
+#[cfg(target_os = "windows")]
+pub type hsize_t = u64;
+#[cfg(not(target_os = "windows"))]
 pub type hsize_t = c_ulong;
 /// HDF5 signed size type
+///
+/// HDF5 defines this as `int64_t`; see [`hsize_t`] for the Windows LLP64 note.
+#[cfg(target_os = "windows")]
+pub type hssize_t = i64;
+#[cfg(not(target_os = "windows"))]
 pub type hssize_t = c_long;
 /// HDF5 address type
 pub type haddr_t = u64;

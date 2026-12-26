@@ -1,6 +1,14 @@
 use super::*;
 
 #[test]
+fn test_hdf5_size_types_are_64_bit() {
+    assert_eq!(std::mem::size_of::<hsize_t>(), 8);
+    assert_eq!(std::mem::size_of::<hssize_t>(), 8);
+    assert_eq!(H5S_UNLIMITED, !0u64);
+    assert_eq!(H5F_UNLIMITED, !0u64);
+}
+
+#[test]
 fn test_hdf5_version_stored() {
     // Initialize HDF5 library
     init(None).expect("Failed to initialize HDF5");
