@@ -124,6 +124,17 @@ jobs:
       - name: Package workspace
         run: cargo package --workspace
 
+  windows-check:
+    name: Windows target check
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+      - name: Check workspace on Windows
+        run: cargo check --workspace --all-features --all-targets --target x86_64-pc-windows-msvc
+
   macos:
     name: macOS
     runs-on: macos-latest
