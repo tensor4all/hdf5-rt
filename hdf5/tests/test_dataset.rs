@@ -5,7 +5,6 @@ use std::io::{Read, Seek, SeekFrom};
 use ndarray::{s, Array1, Array2, ArrayD, IxDyn, SliceInfo};
 use rand::prelude::{Rng, RngExt, SeedableRng, SmallRng};
 
-use hdf5_rt;
 use hdf5_rt as hdf5;
 use hdf5_rt::datatype::{
     BitfieldLayout, ByteOrder, CompoundMember, EnumVariant, IntegerLayout, Padding, StringPadding,
@@ -173,7 +172,7 @@ where
     if ndim == 0 {
         ds.write_scalar(&arr.as_slice().unwrap()[0])?;
         assert_eq!(&ds.read_dyn::<T>()?, arr);
-    } else if arr.len() > 0 {
+    } else if !arr.is_empty() {
         assert!(ds.write_scalar(&arr.as_slice().unwrap()[0]).is_err());
     }
 
@@ -201,7 +200,7 @@ fn test_byte_read_seek_impl(
         reader.unwrap()
     };
     let mut out_bytes = vec![0u8; arr.len()];
-    reader.read(&mut out_bytes.as_mut_slice()).expect("io::Read failed");
+    reader.read_exact(out_bytes.as_mut_slice()).expect("io::Read failed");
     assert_eq!(out_bytes.as_slice(), arr.as_slice().unwrap());
 
     // Read in chunks
@@ -223,14 +222,14 @@ fn test_byte_read_seek_impl(
     // Seek to the beginning and read again
     reader.seek(SeekFrom::Start(0)).expect("io::Seek failed");
     let mut out_bytes = vec![0u8; arr.len()];
-    reader.read(&mut out_bytes.as_mut_slice()).expect("io::Read failed");
+    reader.read_exact(out_bytes.as_mut_slice()).expect("io::Read failed");
     assert_eq!(out_bytes.as_slice(), arr.as_slice().unwrap());
 
     // Seek to a random position from start
     let pos = rng.random_range(0..arr.len() + 1) as u64;
     let seek_pos = reader.seek(SeekFrom::Start(pos)).expect("io::Seek failed") as usize;
     let mut out_bytes = vec![0u8; arr.len() - seek_pos];
-    reader.read(&mut out_bytes.as_mut_slice()).expect("io::Read failed");
+    reader.read_exact(out_bytes.as_mut_slice()).expect("io::Read failed");
     assert_eq!(out_bytes.as_slice(), arr.slice(s![seek_pos..]).as_slice().unwrap());
 
     // Seek from current position
@@ -243,7 +242,7 @@ fn test_byte_read_seek_impl(
         let seek_pos = pos_res.unwrap() as usize;
         assert_eq!(rel_pos + orig_pos, seek_pos as i64);
         let mut out_bytes = vec![0u8; arr.len() - seek_pos];
-        reader.read(&mut out_bytes.as_mut_slice()).expect("io::Read failed");
+        reader.read_exact(out_bytes.as_mut_slice()).expect("io::Read failed");
         assert_eq!(out_bytes.as_slice(), arr.slice(s![seek_pos..]).as_slice().unwrap());
     }
 
@@ -252,7 +251,7 @@ fn test_byte_read_seek_impl(
     let seek_pos = reader.seek(SeekFrom::End(pos)).expect("io::Seek failed") as usize;
     assert_eq!(pos, seek_pos as i64 - arr.len() as i64);
     let mut out_bytes = vec![0u8; arr.len() - seek_pos];
-    reader.read(&mut out_bytes.as_mut_slice()).expect("io::Read failed");
+    reader.read_exact(out_bytes.as_mut_slice()).expect("io::Read failed");
     assert_eq!(out_bytes.as_slice(), arr.slice(s![seek_pos..]).as_slice().unwrap());
 
     // Seek before start

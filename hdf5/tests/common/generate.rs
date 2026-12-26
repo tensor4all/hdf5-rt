@@ -10,7 +10,7 @@ use ndarray::{ArrayD, SliceInfo, SliceInfoElem};
 use num_complex::Complex;
 use rand::distr::StandardUniform;
 use rand::distr::{Alphanumeric, Uniform};
-use rand::prelude::{Distribution, IndexedRandom};
+use rand::prelude::Distribution;
 use rand::prelude::{Rng, RngExt};
 
 pub fn gen_shape<R: Rng + ?Sized>(rng: &mut R, ndim: usize) -> Vec<usize> {
@@ -26,8 +26,7 @@ pub fn gen_slice<R: Rng + ?Sized>(
     rng: &mut R,
     shape: &[usize],
 ) -> SliceInfo<Vec<SliceInfoElem>, ndarray::IxDyn, ndarray::IxDyn> {
-    let rand_slice: Vec<SliceInfoElem> =
-        shape.into_iter().map(|s| gen_slice_one_dim(rng, *s)).collect();
+    let rand_slice: Vec<SliceInfoElem> = shape.iter().map(|s| gen_slice_one_dim(rng, *s)).collect();
     SliceInfo::try_from(rand_slice).unwrap()
 }
 
@@ -148,7 +147,7 @@ impl<const N: usize> Gen for FixedUnicode<N> {
         for _ in 0..len {
             let c = rng.random::<char>();
             if c != '\0' {
-                if s.as_bytes().len() + c.len_utf8() >= len {
+                if s.len() + c.len_utf8() >= len {
                     break;
                 }
                 s.push(c);

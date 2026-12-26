@@ -1,11 +1,12 @@
 use crate::sys::h5t::H5T_class_t;
-use ndarray::{Array2, Axis};
-use std::io::{Seek, SeekFrom};
+#[cfg(feature = "zfp")]
+use ndarray::Axis;
 
 use super::{
     blosc_available, deflate_available, lzf_available, szip_available, validate_filters, Filter,
     FilterInfo, SZip, ScaleOffset,
 };
+#[cfg(feature = "zfp")]
 use crate::hl::filters::zfp_available;
 use crate::test::with_tmp_file;
 use crate::{plist::DatasetCreate, Result};

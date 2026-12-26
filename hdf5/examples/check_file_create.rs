@@ -1,5 +1,4 @@
 use hdf5_rt::File;
-use std::path::Path;
 
 fn main() {
     let path = "/tmp/test.h5";

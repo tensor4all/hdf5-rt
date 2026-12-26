@@ -58,7 +58,6 @@
 #![allow(clippy::missing_const_for_fn)]
 #![allow(clippy::option_if_let_else)]
 #![allow(clippy::return_self_not_must_use)]
-#![cfg_attr(all(clippy, test), allow(clippy::cyclomatic_complexity))]
 #![cfg_attr(not(test), allow(dead_code))]
 // To build docs locally:
 // RUSTDOCFLAGS="--cfg docsrs" cargo +nightly doc --features blosc,lzf

@@ -46,7 +46,7 @@ impl Arbitrary for UnicodeGen {
     fn arbitrary(g: &mut Gen) -> Self {
         let s: String = Arbitrary::arbitrary(g);
         let mut s: String = s.chars().filter(|&c| c != '\0').collect();
-        while s.as_bytes().len() > 1024 {
+        while s.len() > 1024 {
             let n = s.len() - 1;
             s.truncate(n);
         }
@@ -106,7 +106,7 @@ macro_rules! test_default {
     ($test_name:ident, $ty:ident) => {
         #[test]
         pub fn $test_name() {
-            for s in &vec![$ty::new(), Default::default()] {
+            for s in &[$ty::new(), Default::default()] {
                 assert_eq!(s.len(), 0);
                 assert!(s.is_empty());
                 assert_eq!(s.as_bytes(), &[] as &[u8]);
